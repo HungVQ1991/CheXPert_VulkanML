@@ -45,6 +45,8 @@ struct Model_Execution_Options
     std::optional<bool> gpu_profiling;
 };
 
+struct Sync_Handle;
+
 namespace device
 {
 
@@ -65,6 +67,7 @@ bool isFusedGemmAdamOptionEnabled(const Model_Execution_Options &_options, bool 
 bool isGpuProfilingOptionEnabled(const Model_Execution_Options &_options, bool _is_gpu) noexcept;
 
 void executeGraph();
+void executeGraph(Sync_Handle _sync_handle);
 void executePendingTransfers();
 void waitIdle();
 void synchronize();

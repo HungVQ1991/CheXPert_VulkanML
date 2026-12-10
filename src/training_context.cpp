@@ -358,6 +358,7 @@ static std::unique_ptr<ILayer> constructLayerFromConfigImpl(std::ifstream &_inpu
             throw std::runtime_error("Training_Context::constructLayerFromConfig: Invalid MULTI_SCALE_RESNET_18 dimensions");
         }
         bool use_resnet_d = (d_flag & 0x01) != 0;
+        bool output_spatial_maps = (d_flag & 0x40) != 0;
         float lambda_gmp = 0.0f;
         if (d_flag & 0x80)
         {
@@ -367,9 +368,48 @@ static std::unique_ptr<ILayer> constructLayerFromConfigImpl(std::ifstream &_inpu
                 throw std::runtime_error("Training_Context::constructLayerFromConfig: Invalid lambda_gmp in MULTI_SCALE_RESNET_18");
             }
         }
-        auto layer = std::make_unique<Multi_Scale_ResNet18_Balanced_Layer>(height, width, in_c, _execution_target, use_resnet_d);
+        auto layer = std::make_unique<Multi_Scale_ResNet18_Balanced_Layer>(
+            height, width, in_c, _execution_target, use_resnet_d, output_spatial_maps);
         layer->setLambdaGmp(lambda_gmp);
         return layer;
+    }
+    case Layer_Type::CSRA_HEAD:
+    {
+        uint32_t num_classes = 0;
+        uint32_t num_scales = 0;
+        float lambda_csra = 0.5f;
+        float dropout_rate = 0.30f;
+        Data_Type data_type = Data_Type::FLOAT32;
+        readChecked(_input_file_stream, num_classes, "Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD config");
+        readChecked(_input_file_stream, num_scales, "Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD config");
+        readChecked(_input_file_stream, lambda_csra, "Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD config");
+        readChecked(_input_file_stream, dropout_rate, "Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD config");
+        readChecked(_input_file_stream, data_type, "Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD config");
+        if (num_classes == 0 || num_scales == 0 || num_scales > MAX_CONFIG_SUBLAYER_COUNT ||
+            !std::isfinite(lambda_csra) || lambda_csra < 0.0f ||
+            !std::isfinite(dropout_rate) || dropout_rate < 0.0f || dropout_rate >= 1.0f)
+        {
+            throw std::runtime_error("Training_Context::constructLayerFromConfig: Invalid CSRA_HEAD configuration");
+        }
+        std::vector<uint32_t> scale_channels(num_scales);
+        std::vector<uint32_t> scale_heights(num_scales);
+        std::vector<uint32_t> scale_widths(num_scales);
+        _input_file_stream.read(reinterpret_cast<char *>(scale_channels.data()), static_cast<std::streamsize>(num_scales * sizeof(uint32_t)));
+        _input_file_stream.read(reinterpret_cast<char *>(scale_heights.data()), static_cast<std::streamsize>(num_scales * sizeof(uint32_t)));
+        _input_file_stream.read(reinterpret_cast<char *>(scale_widths.data()), static_cast<std::streamsize>(num_scales * sizeof(uint32_t)));
+        if (!_input_file_stream)
+        {
+            throw std::runtime_error("Training_Context::constructLayerFromConfig: Truncated CSRA_HEAD scale dimensions");
+        }
+        return std::make_unique<Csra_Head_Layer>(
+            std::move(scale_channels),
+            num_classes,
+            std::move(scale_heights),
+            std::move(scale_widths),
+            lambda_csra,
+            dropout_rate,
+            _execution_target,
+            data_type);
     }
     case Layer_Type::RES_NET_BLOCK_2D:
     {

@@ -44,7 +44,8 @@ enum class Layer_Type : uint32_t
     NN_UNET = 22,
     MULTI_SCALE_RESNET_18 = 23,
     AVG_POOL_2D = 24,
-    LAYER_TYPE_END = 25
+    CSRA_HEAD = 25,
+    LAYER_TYPE_END = 26
 };
 
 enum class Hook_Type
@@ -63,6 +64,7 @@ private:
 protected:
     bool is_accumulated = false;
     bool is_mixed_precision_enabled = false;
+    bool is_trainable = true;
 
     template<typename T>
     static std::string getEnumString(T str)
@@ -74,6 +76,7 @@ protected:
     {
         _target.setAccumulated(is_accumulated);
         _target.setMixedPrecision(is_mixed_precision_enabled);
+        _target.setTrainable(is_trainable);
     }
 
 public:
@@ -92,7 +95,8 @@ public:
     ILayer(const ILayer &other)
         : hook_lifetime_token(std::make_shared<bool>(true)),
           is_accumulated(other.is_accumulated),
-          is_mixed_precision_enabled(other.is_mixed_precision_enabled)
+          is_mixed_precision_enabled(other.is_mixed_precision_enabled),
+          is_trainable(other.is_trainable)
     {
     }
     ILayer &operator=(const ILayer &other)
@@ -101,13 +105,15 @@ public:
         {
             is_accumulated = other.is_accumulated;
             is_mixed_precision_enabled = other.is_mixed_precision_enabled;
+            is_trainable = other.is_trainable;
         }
         return *this;
     }
     ILayer(ILayer &&other)
         : hook_lifetime_token(std::make_shared<bool>(true)),
           is_accumulated(other.is_accumulated),
-          is_mixed_precision_enabled(other.is_mixed_precision_enabled)
+          is_mixed_precision_enabled(other.is_mixed_precision_enabled),
+          is_trainable(other.is_trainable)
     {
     }
     ILayer &operator=(ILayer &&other) noexcept
@@ -116,6 +122,7 @@ public:
         {
             is_accumulated = other.is_accumulated;
             is_mixed_precision_enabled = other.is_mixed_precision_enabled;
+            is_trainable = other.is_trainable;
         }
         return *this;
     }
@@ -161,6 +168,8 @@ public:
     virtual void setTrainingMode(bool) {}
     virtual void setMixedPrecision(bool _enable) noexcept { is_mixed_precision_enabled = _enable; }
     virtual bool isMixedPrecisionEnabled() const noexcept { return is_mixed_precision_enabled; }
+    virtual void setTrainable(bool _is_trainable) noexcept { is_trainable = _is_trainable; }
+    virtual bool isTrainable() const noexcept { return is_trainable; }
     virtual void invalidateWeightCache() noexcept {}
     virtual void prepareInference() {}
     virtual void snapshotNonTrainableState(std::vector<std::vector<float>> &) const {}

@@ -21,3 +21,4 @@
 #include "layer/nn_unet_layer.h"
 #include "layer/avg_pool2d_layer.h"
 #include "layer/multi_scale_resnet18_balanced_layer.h"
+#include "layer/csra_head_layer.h"

@@ -849,6 +849,18 @@ bool testAslLoss(Execution_Target exec_target)
         return false;
     }
 
+    Tensor grad_enqueued(exec_target);
+    Tensor loss_enqueued(exec_target);
+    cost_fn.enqueueLossAndGradient(pred, target, grad_enqueued, loss_enqueued);
+    flushIfGpu(exec_target);
+    const float loss_enqueued_val = loss_enqueued.getScalar() / static_cast<float>(pred.getTotalElements());
+    if (!std::isfinite(loss_enqueued_val) ||
+        !nearlyEqual(loss_separate, loss_enqueued_val, 1e-5f) ||
+        !verifyTensorsClose(grad_separate, grad_enqueued, 1e-4f))
+    {
+        return false;
+    }
+
     const auto grad_vec = grad_separate.getData();
     const double rel_err = computeNumericalGradientMaxRelErr(
         pred_vals,

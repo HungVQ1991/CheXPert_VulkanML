@@ -3,6 +3,7 @@
 #include <atomic>
 #include <vulkan/vulkan.h>
 
+#include "engine/async_data_pipeline.h"
 #include "engine/execution_engine.h"
 #include "engine/vulkan_context.h"
 
@@ -216,6 +217,12 @@ bool isGpuProfilingOptionEnabled(const Model_Execution_Options &_options, bool _
 void executeGraph()
 {
     Execution_Engine::getInstance().executeGraph();
+}
+
+void executeGraph(Sync_Handle _sync_handle)
+{
+    VkFence external_fence = reinterpret_cast<VkFence>(static_cast<uintptr_t>(_sync_handle.raw));
+    Execution_Engine::getInstance().executeGraph(external_fence);
 }
 
 void executePendingTransfers()

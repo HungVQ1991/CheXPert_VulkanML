@@ -27,6 +27,7 @@ private:
     uint32_t in_channels = 2;
     Execution_Target execution_target = Tensor::getDefaultExecutionTarget();
     bool use_resnet_d = true;
+    bool output_spatial_maps = false;
 
     std::unique_ptr<Conv2d_Layer> stem_conv;
     std::unique_ptr<Batch_Norm_2d_Layer> stem_bn;
@@ -122,7 +123,8 @@ public:
         uint32_t _width = 320,
         uint32_t _in_channels = 2,
         Execution_Target _execution_target = Tensor::getDefaultExecutionTarget(),
-        bool _use_resnet_d = true);
+        bool _use_resnet_d = true,
+        bool _output_spatial_maps = false);
 
     ~Multi_Scale_ResNet18_Balanced_Layer() noexcept override = default;
 
@@ -181,7 +183,18 @@ public:
     uint32_t getStage4Height() const noexcept { return h_stage4_dim; }
     uint32_t getStage4Width() const noexcept { return w_stage4_dim; }
     bool getUseResNetD() const noexcept { return use_resnet_d; }
-    uint32_t getOutputDimension() const noexcept { return OUTPUT_DIM; }
+    bool getOutputSpatialMaps() const noexcept { return output_spatial_maps; }
+    void setOutputSpatialMaps(bool _val) noexcept { output_spatial_maps = _val; }
+    uint32_t getSpatialOutputDimension() const noexcept
+    {
+        return h_stage2_dim * w_stage2_dim * STAGE2_CHANNELS +
+               h_stage3_dim * w_stage3_dim * STAGE3_CHANNELS +
+               h_stage4_dim * w_stage4_dim * STAGE4_CHANNELS;
+    }
+    uint32_t getOutputDimension() const noexcept
+    {
+        return output_spatial_maps ? getSpatialOutputDimension() : OUTPUT_DIM;
+    }
     void setLambdaGmp(float _val) noexcept { lambda_gmp = _val; }
     float getLambdaGmp() const noexcept { return lambda_gmp; }
     Execution_Target getExecutionTarget() const override { return execution_target; }
@@ -193,5 +206,6 @@ public:
     void setMixedPrecision(bool _enable) noexcept override;
     void setTrainingMode(bool _is_training) override;
     void setAccumulated(bool _is_accumulated) noexcept override;
+    void setTrainable(bool _is_trainable) noexcept override;
     void invalidateWeightCache() noexcept override;
 };

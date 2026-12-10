@@ -23,12 +23,14 @@ Multi_Scale_ResNet18_Balanced_Layer::Multi_Scale_ResNet18_Balanced_Layer(
     uint32_t _width,
     uint32_t _in_channels,
     Execution_Target _execution_target,
-    bool _use_resnet_d)
+    bool _use_resnet_d,
+    bool _output_spatial_maps)
     : input_height(_height),
       input_width(_width),
       in_channels(_in_channels),
       execution_target(_execution_target),
       use_resnet_d(_use_resnet_d),
+      output_spatial_maps(_output_spatial_maps),
       lambda_gmp(0.2f),
       last_forward_lambda_gmp(0.2f),
       is_training(true),
@@ -144,6 +146,36 @@ Tensor Multi_Scale_ResNet18_Balanced_Layer::forward(const Tensor &_input_tensor)
 
     x = stage2_block1->forward(stage1_output);
     stage2_output = stage2_block2->forward(x);
+
+    x = stage3_block1->forward(stage2_output);
+    stage3_output = stage3_block2->forward(x);
+
+    x = stage4_block1->forward(stage3_output);
+    stage4_output = stage4_block2->forward(x);
+
+    if (output_spatial_maps)
+    {
+        const size_t b = input_tensor.getShape()[0];
+        const size_t s2_cols = static_cast<size_t>(h_stage2_dim) * w_stage2_dim * STAGE2_CHANNELS;
+        const size_t s3_cols = static_cast<size_t>(h_stage3_dim) * w_stage3_dim * STAGE3_CHANNELS;
+        const size_t s4_cols = static_cast<size_t>(h_stage4_dim) * w_stage4_dim * STAGE4_CHANNELS;
+
+        Tensor s2_flat = (stage2_output.getShape().getRank() == 2 && stage2_output.getShape()[1] == s2_cols)
+            ? stage2_output
+            : stage2_output.view(Shape{b, s2_cols});
+        Tensor s3_flat = (stage3_output.getShape().getRank() == 2 && stage3_output.getShape()[1] == s3_cols)
+            ? stage3_output
+            : stage3_output.view(Shape{b, s3_cols});
+        Tensor s4_flat = (stage4_output.getShape().getRank() == 2 && stage4_output.getShape()[1] == s4_cols)
+            ? stage4_output
+            : stage4_output.view(Shape{b, s4_cols});
+
+        s2_flat.concatenateColumns(s3_flat, v23_concat);
+        v23_concat.concatenateColumns(s4_flat, final_output);
+        is_forward_completed = true;
+        return final_output;
+    }
+
     Tensor v2 = gap2->forward(stage2_output);
     if (last_forward_lambda_gmp > 0.0f)
     {
@@ -154,8 +186,6 @@ Tensor Multi_Scale_ResNet18_Balanced_Layer::forward(const Tensor &_input_tensor)
     }
     v2 = bn_v2->forward(v2);
 
-    x = stage3_block1->forward(stage2_output);
-    stage3_output = stage3_block2->forward(x);
     Tensor v3 = gap3->forward(stage3_output);
     if (last_forward_lambda_gmp > 0.0f)
     {
@@ -166,8 +196,6 @@ Tensor Multi_Scale_ResNet18_Balanced_Layer::forward(const Tensor &_input_tensor)
     }
     v3 = bn_v3->forward(v3);
 
-    x = stage4_block1->forward(stage3_output);
-    stage4_output = stage4_block2->forward(x);
     Tensor v4 = gap4->forward(stage4_output);
     if (last_forward_lambda_gmp > 0.0f)
     {
@@ -193,9 +221,55 @@ Tensor Multi_Scale_ResNet18_Balanced_Layer::backward(const Tensor &_output_gradi
                            Log_Level::LOG_ERROR, true, 0, Log_Feature::BACKWARD_PROPAGATION);
         throw std::runtime_error("Multi_Scale_ResNet18_Balanced_Layer::backward: Forward must be called before backward");
     }
-    if (_output_gradient.getColumns() != OUTPUT_DIM)
+    const size_t expected_cols = getOutputDimension();
+    if (_output_gradient.getColumns() != expected_cols)
     {
         throw std::invalid_argument("Multi_Scale_ResNet18_Balanced_Layer::backward: Output gradient column count mismatch");
+    }
+
+    if (!is_trainable)
+    {
+        input_gradient_tensor = Tensor(0, 0, execution_target);
+        return input_gradient_tensor;
+    }
+
+    if (output_spatial_maps)
+    {
+        const size_t s2_cols = static_cast<size_t>(h_stage2_dim) * w_stage2_dim * STAGE2_CHANNELS;
+        const size_t s3_cols = static_cast<size_t>(h_stage3_dim) * w_stage3_dim * STAGE3_CHANNELS;
+
+        _output_gradient.splitColumns(s2_cols + s3_cols, g23_split, g4_split);
+        g23_split.splitColumns(s2_cols, g2_split, g3_split);
+
+        Tensor g4_shaped = (g4_split.getShape() == stage4_output.getShape()) ? g4_split : g4_split.view(stage4_output.getShape());
+        Tensor g3_shaped = (g3_split.getShape() == stage3_output.getShape()) ? g3_split : g3_split.view(stage3_output.getShape());
+        Tensor g2_shaped = (g2_split.getShape() == stage2_output.getShape()) ? g2_split : g2_split.view(stage2_output.getShape());
+
+        stage4_gradient = g4_shaped;
+        Tensor dO3_s4 = stage4_block2->backward(stage4_gradient);
+        dO3_s4 = stage4_block1->backward(dO3_s4);
+
+        dO3_s4.add(g3_shaped, stage3_gradient);
+        Tensor dO2_s3 = stage3_block2->backward(stage3_gradient);
+        dO2_s3 = stage3_block1->backward(dO2_s3);
+
+        dO2_s3.add(g2_shaped, stage2_gradient);
+        Tensor dO1 = stage2_block2->backward(stage2_gradient);
+        dO1 = stage2_block1->backward(dO1);
+
+        stage1_gradient = dO1;
+        Tensor dO0 = stage1_block2->backward(dO1);
+        dO0 = stage1_block1->backward(dO0);
+
+        Tensor stem_g = stem_downsample_act->backward(dO0);
+        stem_g = stem_downsample_bn->backward(stem_g);
+        stem_g = stem_downsample_conv->backward(stem_g);
+
+        stem_g = stem_act->backward(stem_g);
+        stem_g = stem_bn->backward(stem_g);
+        input_gradient_tensor = stem_conv->backward(stem_g);
+
+        return input_gradient_tensor;
     }
 
     _output_gradient.splitColumns(STAGE23_SPLIT_DIM, g23_split, g4_split);
@@ -279,7 +353,7 @@ Tensor Multi_Scale_ResNet18_Balanced_Layer::backward(const Tensor &_output_gradi
 std::unique_ptr<ILayer> Multi_Scale_ResNet18_Balanced_Layer::clone() const
 {
     auto cloned = std::make_unique<Multi_Scale_ResNet18_Balanced_Layer>(
-        input_height, input_width, in_channels, execution_target, use_resnet_d);
+        input_height, input_width, in_channels, execution_target, use_resnet_d, output_spatial_maps);
     auto clone_as = [](const auto &src_ptr, auto &dst_ptr) {
         using LayerT = typename std::remove_reference_t<decltype(dst_ptr)>::element_type;
         if (src_ptr)
@@ -309,9 +383,11 @@ std::unique_ptr<ILayer> Multi_Scale_ResNet18_Balanced_Layer::clone() const
     clone_as(gap4, cloned->gap4);
     clone_as(bn_v4, cloned->bn_v4);
     cloned->setLambdaGmp(lambda_gmp);
+    cloned->setOutputSpatialMaps(output_spatial_maps);
     cloned->setTrainingMode(is_training);
     cloned->setMixedPrecision(is_mixed_precision_enabled);
     cloned->setAccumulated(is_accumulated);
+    cloned->setTrainable(is_trainable);
     return cloned;
 }
 
@@ -473,6 +549,10 @@ void Multi_Scale_ResNet18_Balanced_Layer::resetGradients()
 
 std::vector<std::pair<Tensor *, Tensor *>> Multi_Scale_ResNet18_Balanced_Layer::getParametersAndGradients()
 {
+    if (!is_trainable)
+    {
+        return {};
+    }
     std::vector<std::pair<Tensor *, Tensor *>> total_params;
 
     auto appendParams = [&total_params](ILayer *layer) {
@@ -493,15 +573,15 @@ std::vector<std::pair<Tensor *, Tensor *>> Multi_Scale_ResNet18_Balanced_Layer::
 
     appendParams(stage2_block1.get());
     appendParams(stage2_block2.get());
-    appendParams(bn_v2.get());
+    if (!output_spatial_maps) appendParams(bn_v2.get());
 
     appendParams(stage3_block1.get());
     appendParams(stage3_block2.get());
-    appendParams(bn_v3.get());
+    if (!output_spatial_maps) appendParams(bn_v3.get());
 
     appendParams(stage4_block1.get());
     appendParams(stage4_block2.get());
-    appendParams(bn_v4.get());
+    if (!output_spatial_maps) appendParams(bn_v4.get());
 
     return total_params;
 }
@@ -528,15 +608,15 @@ std::vector<const Tensor *> Multi_Scale_ResNet18_Balanced_Layer::getNoDecayParam
 
     appendNoDecay(stage2_block1.get());
     appendNoDecay(stage2_block2.get());
-    appendNoDecay(bn_v2.get());
+    if (!output_spatial_maps) appendNoDecay(bn_v2.get());
 
     appendNoDecay(stage3_block1.get());
     appendNoDecay(stage3_block2.get());
-    appendNoDecay(bn_v3.get());
+    if (!output_spatial_maps) appendNoDecay(bn_v3.get());
 
     appendNoDecay(stage4_block1.get());
     appendNoDecay(stage4_block2.get());
-    appendNoDecay(bn_v4.get());
+    if (!output_spatial_maps) appendNoDecay(bn_v4.get());
 
     return no_decay;
 }
@@ -607,7 +687,7 @@ void Multi_Scale_ResNet18_Balanced_Layer::saveConfiguration(std::ofstream &_outp
     _output_file_stream.write(reinterpret_cast<const char *>(&input_height), sizeof(input_height));
     _output_file_stream.write(reinterpret_cast<const char *>(&input_width), sizeof(input_width));
     _output_file_stream.write(reinterpret_cast<const char *>(&in_channels), sizeof(in_channels));
-    uint8_t d_flag = (use_resnet_d ? 1 : 0) | (lambda_gmp > 0.0f ? 0x80 : 0);
+    uint8_t d_flag = (use_resnet_d ? 0x01 : 0) | (output_spatial_maps ? 0x40 : 0) | (lambda_gmp > 0.0f ? 0x80 : 0);
     _output_file_stream.write(reinterpret_cast<const char *>(&d_flag), sizeof(d_flag));
     if (d_flag & 0x80)
     {
@@ -867,6 +947,26 @@ void Multi_Scale_ResNet18_Balanced_Layer::setAccumulated(bool _is_accumulated) n
     stage4_block2->setAccumulated(_is_accumulated);
     gap4->setAccumulated(_is_accumulated);
     bn_v4->setAccumulated(_is_accumulated);
+}
+
+void Multi_Scale_ResNet18_Balanced_Layer::setTrainable(bool _is_trainable) noexcept
+{
+    ILayer::setTrainable(_is_trainable);
+    stem_conv->setTrainable(_is_trainable);
+    stem_bn->setTrainable(_is_trainable);
+    stem_downsample_conv->setTrainable(_is_trainable);
+    stem_downsample_bn->setTrainable(_is_trainable);
+    stage1_block1->setTrainable(_is_trainable);
+    stage1_block2->setTrainable(_is_trainable);
+    stage2_block1->setTrainable(_is_trainable);
+    stage2_block2->setTrainable(_is_trainable);
+    bn_v2->setTrainable(_is_trainable);
+    stage3_block1->setTrainable(_is_trainable);
+    stage3_block2->setTrainable(_is_trainable);
+    bn_v3->setTrainable(_is_trainable);
+    stage4_block1->setTrainable(_is_trainable);
+    stage4_block2->setTrainable(_is_trainable);
+    bn_v4->setTrainable(_is_trainable);
 }
 
 void Multi_Scale_ResNet18_Balanced_Layer::invalidateWeightCache() noexcept

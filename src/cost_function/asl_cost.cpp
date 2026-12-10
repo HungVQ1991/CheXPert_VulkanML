@@ -53,3 +53,17 @@ float Asl_Cost::computeLossAndGradient(const Tensor &prediction_tensor, const Te
     ops::loss::asl(prediction_tensor, target_tensor, loss_matrix, gamma_pos, gamma_neg, clip_margin, epsilon);
     return loss_matrix.getScalar() / static_cast<float>(prediction_tensor.getTotalElements());
 }
+
+void Asl_Cost::enqueueLossAndGradient(const Tensor &prediction_tensor, const Tensor &target_tensor, Tensor &gradient_out, Tensor &loss_out) const
+{
+    if (!cost_internal::validateDenseInputs(prediction_tensor, target_tensor, "Asl_Cost::enqueueLossAndGradient", false, false))
+    {
+        gradient_out = Tensor(0, 0, prediction_tensor.getExecutionTarget());
+        loss_out = Tensor(1, 1, prediction_tensor.getExecutionTarget());
+        loss_out.zero();
+        return;
+    }
+    ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon);
+    cost_internal::syncScratchTarget(loss_out, prediction_tensor.getExecutionTarget());
+    ops::loss::asl(prediction_tensor, target_tensor, loss_out, gamma_pos, gamma_neg, clip_margin, epsilon);
+}
