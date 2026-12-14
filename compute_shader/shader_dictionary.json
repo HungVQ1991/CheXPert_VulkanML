@@ -1123,5 +1123,23 @@
     "input_count": 1,
     "output_count": 1,
     "supports_cooperative_matrix": false
+  },
+  "SUM_SQUARES_PARTIAL": {
+    "op_class": "STANDALONE",
+    "input_count": 1,
+    "output_count": 1,
+    "supports_cooperative_matrix": false
+  },
+  "SUM_SQUARES_PARTIAL_FP16": {
+    "op_class": "STANDALONE",
+    "input_count": 1,
+    "output_count": 1,
+    "supports_cooperative_matrix": false
+  },
+  "EMA_UPDATE": {
+    "op_class": "STANDALONE",
+    "input_count": 1,
+    "output_count": 1,
+    "supports_cooperative_matrix": false
   }
 }

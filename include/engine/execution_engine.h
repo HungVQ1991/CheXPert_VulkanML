@@ -126,6 +126,7 @@ public:
     static constexpr size_t SCRATCH_CONV2D_BWD_IM2COL = 1;
     static constexpr size_t SCRATCH_LOSS_PARTIALS = 2;
     static constexpr size_t SCRATCH_GEMM_SPLITK = 5;
+    static constexpr size_t SCRATCH_GRAD_NORM_PARTIALS = 6;
 
     std::shared_ptr<gpu::vector> acquireReusableScratchBuffer(size_t slot_id,
                                                               size_t required_bytes,

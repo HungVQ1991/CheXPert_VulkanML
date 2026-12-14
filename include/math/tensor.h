@@ -208,6 +208,7 @@ public:
     void splitRows(size_t split_index, Tensor &result_up, Tensor &result_down) const;
     std::pair<Tensor, Tensor> splitRows(size_t split_index) const;
     float getScalar() const;
+    double sumOfSquares() const;
     std::string toString(size_t max_display_rows = 10, size_t max_display_columns = 10) const;
     void print(std::ostream &os, size_t max_display_rows = 10, size_t max_display_columns = 10) const;
     void print(size_t max_display_rows = 10, size_t max_display_columns = 10) const;

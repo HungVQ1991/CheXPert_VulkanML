@@ -27,7 +27,22 @@ float Asl_Cost::computeLoss(const Tensor &_prediction_matrix, const Tensor &_tar
     }
     cost_internal::syncScratchTarget(loss_matrix, _prediction_matrix.getExecutionTarget());
     ops::loss::asl(_prediction_matrix, _target_matrix, loss_matrix, gamma_pos, gamma_neg, clip_margin, epsilon);
-    return loss_matrix.getScalar() / static_cast<float>(_prediction_matrix.getTotalElements());
+    size_t denom = _prediction_matrix.getTotalElements();
+    if (_target_matrix.getExecutionTarget() == Execution_Target::CPU)
+    {
+        const auto &t_vals = _target_matrix.getData();
+        size_t valid_cnt = 0;
+        for (float v : t_vals)
+        {
+            if (!std::isnan(v) && v >= 0.0f) ++valid_cnt;
+        }
+        if (valid_cnt == 0)
+        {
+            return 0.0f;
+        }
+        denom = valid_cnt;
+    }
+    return (denom > 0) ? (loss_matrix.getScalar() / static_cast<float>(denom)) : 0.0f;
 }
 
 Tensor Asl_Cost::computeGradient(const Tensor &_prediction_matrix, const Tensor &_target_matrix) const
@@ -43,18 +58,43 @@ Tensor Asl_Cost::computeGradient(const Tensor &_prediction_matrix, const Tensor 
 
 float Asl_Cost::computeLossAndGradient(const Tensor &prediction_tensor, const Tensor &target_tensor, Tensor &gradient_out) const
 {
+    return computeLossAndGradient(prediction_tensor, target_tensor, gradient_out, 0);
+}
+
+float Asl_Cost::computeLossAndGradient(const Tensor &prediction_tensor, const Tensor &target_tensor, Tensor &gradient_out, size_t valid_elements) const
+{
     if (!cost_internal::validateDenseInputs(prediction_tensor, target_tensor, "Asl_Cost::computeLossAndGradient", false, false))
     {
         gradient_out = Tensor(0, 0, prediction_tensor.getExecutionTarget());
         return 0.0f;
     }
-    ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon);
+    const size_t denom = (valid_elements > 0) ? valid_elements : prediction_tensor.getTotalElements();
+    if (valid_elements == 0 && prediction_tensor.getExecutionTarget() == Execution_Target::CPU)
+    {
+        const auto &t_vals = target_tensor.getData();
+        size_t cnt = 0;
+        for (float v : t_vals)
+        {
+            if (!std::isnan(v) && v >= 0.0f) ++cnt;
+        }
+        if (cnt == 0)
+        {
+            gradient_out = Tensor(prediction_tensor.getShape(), std::vector<float>(prediction_tensor.getTotalElements(), 0.0f),
+                                  prediction_tensor.getDataType(), Execution_Target::CPU);
+            return 0.0f;
+        }
+        ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon, nullptr, cnt);
+        cost_internal::syncScratchTarget(loss_matrix, prediction_tensor.getExecutionTarget());
+        ops::loss::asl(prediction_tensor, target_tensor, loss_matrix, gamma_pos, gamma_neg, clip_margin, epsilon);
+        return loss_matrix.getScalar() / static_cast<float>(cnt);
+    }
+    ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon, nullptr, valid_elements);
     cost_internal::syncScratchTarget(loss_matrix, prediction_tensor.getExecutionTarget());
     ops::loss::asl(prediction_tensor, target_tensor, loss_matrix, gamma_pos, gamma_neg, clip_margin, epsilon);
-    return loss_matrix.getScalar() / static_cast<float>(prediction_tensor.getTotalElements());
+    return (denom > 0) ? (loss_matrix.getScalar() / static_cast<float>(denom)) : 0.0f;
 }
 
-void Asl_Cost::enqueueLossAndGradient(const Tensor &prediction_tensor, const Tensor &target_tensor, Tensor &gradient_out, Tensor &loss_out) const
+void Asl_Cost::enqueueLossAndGradient(const Tensor &prediction_tensor, const Tensor &target_tensor, Tensor &gradient_out, Tensor &loss_out, size_t valid_elements) const
 {
     if (!cost_internal::validateDenseInputs(prediction_tensor, target_tensor, "Asl_Cost::enqueueLossAndGradient", false, false))
     {
@@ -63,7 +103,7 @@ void Asl_Cost::enqueueLossAndGradient(const Tensor &prediction_tensor, const Ten
         loss_out.zero();
         return;
     }
-    ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon);
+    ops::loss::aslGradient(prediction_tensor, target_tensor, gradient_out, gamma_pos, gamma_neg, clip_margin, epsilon, nullptr, valid_elements);
     cost_internal::syncScratchTarget(loss_out, prediction_tensor.getExecutionTarget());
     ops::loss::asl(prediction_tensor, target_tensor, loss_out, gamma_pos, gamma_neg, clip_margin, epsilon);
 }

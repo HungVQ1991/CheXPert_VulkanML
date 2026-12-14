@@ -216,6 +216,7 @@ function(add_project_executable target_name source_files is_default_build)
     endif()
 
     if(target_name STREQUAL "train_chexpert" OR
+       target_name STREQUAL "train_chexpert_resnet34d" OR
        target_name STREQUAL "vulkanml_tests" OR
        target_name STREQUAL "test_bn" OR
        target_name STREQUAL "test_nnunet")

@@ -1,0 +1,25 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer Src_Buffer {
+    float src_data[];
+};
+
+layout(std430, set = 0, binding = 1) buffer Ema_Buffer {
+    float ema_data[];
+};
+
+layout(push_constant) uniform Push_Constants {
+    uint total_elements;
+    float decay;
+} push_constants;
+
+void main() {
+    uint wg_id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint idx = wg_id * 256u + gl_LocalInvocationID.x;
+    if (idx >= push_constants.total_elements) {
+        return;
+    }
+    ema_data[idx] = push_constants.decay * ema_data[idx] + (1.0f - push_constants.decay) * src_data[idx];
+}

@@ -29,6 +29,7 @@
 #include "helper/training_profiler.h"
 #include "learning_rate/cosine_annealing.h"
 #include "math/gpu_tensor_impl.h"
+#include "ops/reduction/reduction.h"
 #include "optimizer/adam_optimizer.h"
 #include "training_context.h"
 
@@ -333,6 +334,20 @@ std::vector<const Tensor *> Neural_Network::getNoDecayParameters() const
     return no_decay_parameters;
 }
 
+std::vector<Tensor *> Neural_Network::getStateTensors()
+{
+    std::vector<Tensor *> state_tensors;
+    for (auto &layer : layers)
+    {
+        if (layer)
+        {
+            auto ls = layer->getStateTensors();
+            state_tensors.insert(state_tensors.end(), ls.begin(), ls.end());
+        }
+    }
+    return state_tensors;
+}
+
 float Neural_Network::clipGradients(float max_norm)
 {
     if (std::isnan(max_norm) || max_norm <= 0.0f)
@@ -346,51 +361,45 @@ float Neural_Network::clipGradients(float max_norm)
         return 0.0f;
     }
 
-    if (execution_target == Execution_Target::VULKAN_GPU &&
-        !Execution_Engine::getInstance().getCurrentGraph().getNodes().empty())
-    {
-        Execution_Engine::getInstance().executeGraph();
-    }
-
-    double sum_squares = 0.0;
-    bool has_nan_inf = false;
-    size_t param_idx = 0;
-
+    std::vector<const Tensor *> grad_tensors;
+    grad_tensors.reserve(pairs.size());
     for (const auto &[param, grad] : pairs)
     {
         if (grad && !grad->isEmpty() && grad->getTotalElements() > 0)
         {
-            const auto &data = grad->getData();
-            size_t nan_count = 0;
-            double p_sum_sq = 0.0;
-            for (float val : data)
-            {
-                if (std::isnan(val) || std::isinf(val))
-                {
-                    has_nan_inf = true;
-                    nan_count++;
-                }
-                else
-                {
-                    p_sum_sq += static_cast<double>(val) * static_cast<double>(val);
-                }
-            }
-            if (nan_count > 0)
-            {
-                Logger::logMessage(Input_Format{"Neural_Network::clipGradients: Param #{} (shape={}) has {} NaN/Inf values! First={:.6e}",
-                                                param_idx, grad->getShape().toString(), nan_count, data.empty() ? 0.0f : data[0]},
-                                   Log_Level::LOG_WARNING,
-                                   true,
-                                   0,
-                                   Log_Feature::GRADIENT_HEALTH | Log_Feature::TRAINING);
-            }
-            sum_squares += p_sum_sq;
+            grad_tensors.push_back(grad);
         }
-        param_idx++;
     }
 
-    if (has_nan_inf)
+    const double sum_squares = ops::reduction::sumOfSquares(grad_tensors);
+    if (!std::isfinite(sum_squares))
     {
+        size_t param_idx = 0;
+        for (const auto &[param, grad] : pairs)
+        {
+            if (grad && !grad->isEmpty() && grad->getTotalElements() > 0)
+            {
+                const auto &data = grad->getData();
+                size_t nan_count = 0;
+                for (float val : data)
+                {
+                    if (std::isnan(val) || std::isinf(val))
+                    {
+                        nan_count++;
+                    }
+                }
+                if (nan_count > 0)
+                {
+                    Logger::logMessage(Input_Format{"Neural_Network::clipGradients: Param #{} (shape={}) has {} NaN/Inf values! First={:.6e}",
+                                                    param_idx, grad->getShape().toString(), nan_count, data.empty() ? 0.0f : data[0]},
+                                       Log_Level::LOG_WARNING,
+                                       true,
+                                       0,
+                                       Log_Feature::GRADIENT_HEALTH | Log_Feature::TRAINING);
+                }
+            }
+            param_idx++;
+        }
         return std::numeric_limits<float>::quiet_NaN();
     }
 
@@ -1568,6 +1577,8 @@ void Neural_Network::loadTrainingCheckpoint(const std::string &_file_path, size_
             has_custom_loss_scaler = true;
         }
     }
+
+    setTrainingMode(is_training_mode);
 
     auto nd = getNoDecayParameters();
     if (!nd.empty() && training_context.hasOptimizer())

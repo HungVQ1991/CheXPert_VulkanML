@@ -33,7 +33,7 @@ void cceGradient(const Tensor &prediction, const Tensor &target, Tensor &output,
 void huber(const Tensor &prediction, const Tensor &target, Tensor &output, float delta = 1.0f, Execution_Engine *engine = nullptr);
 void huberGradient(const Tensor &prediction, const Tensor &target, Tensor &output, float delta = 1.0f, Execution_Engine *engine = nullptr);
 void asl(const Tensor &prediction, const Tensor &target, Tensor &output, float gamma_pos = 1.0f, float gamma_neg = 4.0f, float clip_margin = 0.05f, float epsilon = 1e-7f, Execution_Engine *engine = nullptr);
-void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output, float gamma_pos = 1.0f, float gamma_neg = 4.0f, float clip_margin = 0.05f, float epsilon = 1e-7f, Execution_Engine *engine = nullptr);
+void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output, float gamma_pos = 1.0f, float gamma_neg = 4.0f, float clip_margin = 0.05f, float epsilon = 1e-7f, Execution_Engine *engine = nullptr, size_t valid_elements_override = 0);
 void dice(const Tensor& prediction, const Tensor& target, Tensor& output, float epsilon = 1e-7f, bool write_stats = false, Execution_Engine *engine = nullptr);
 void diceGradient(const Tensor& prediction, const Tensor& target, Tensor& output, float epsilon = 1e-7f, const Tensor* stats_tensor = nullptr, Execution_Engine *engine = nullptr);
 

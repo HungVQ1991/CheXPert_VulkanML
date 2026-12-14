@@ -586,6 +586,40 @@ std::vector<std::pair<Tensor *, Tensor *>> Multi_Scale_ResNet18_Balanced_Layer::
     return total_params;
 }
 
+std::vector<Tensor *> Multi_Scale_ResNet18_Balanced_Layer::getStateTensors()
+{
+    std::vector<Tensor *> state;
+    auto appendState = [&state](ILayer *layer) {
+        if (layer)
+        {
+            auto ls = layer->getStateTensors();
+            state.insert(state.end(), ls.begin(), ls.end());
+        }
+    };
+
+    appendState(stem_conv.get());
+    appendState(stem_bn.get());
+    appendState(stem_downsample_conv.get());
+    appendState(stem_downsample_bn.get());
+
+    appendState(stage1_block1.get());
+    appendState(stage1_block2.get());
+
+    appendState(stage2_block1.get());
+    appendState(stage2_block2.get());
+    if (!output_spatial_maps) appendState(bn_v2.get());
+
+    appendState(stage3_block1.get());
+    appendState(stage3_block2.get());
+    if (!output_spatial_maps) appendState(bn_v3.get());
+
+    appendState(stage4_block1.get());
+    appendState(stage4_block2.get());
+    if (!output_spatial_maps) appendState(bn_v4.get());
+
+    return state;
+}
+
 std::vector<const Tensor *> Multi_Scale_ResNet18_Balanced_Layer::getNoDecayParameters() const
 {
     std::vector<const Tensor *> no_decay;

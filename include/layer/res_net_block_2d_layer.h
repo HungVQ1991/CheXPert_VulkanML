@@ -119,6 +119,7 @@ public:
     void loadCheckpoint(std::ifstream &_input_file_stream) override;
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() override;
     std::vector<const Tensor *> getNoDecayParameters() const override;
+    std::vector<Tensor *> getStateTensors() override;
     void zeroInitLastBatchNorm();
     const std::vector<std::unique_ptr<ILayer>> &getShortcutBranch() const noexcept;
     const std::vector<std::unique_ptr<ILayer>> &getMainBranch() const noexcept;

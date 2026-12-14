@@ -612,6 +612,20 @@ std::vector<std::pair<Tensor *, Tensor *>> Csra_Head_Layer::getParametersAndGrad
     return params;
 }
 
+std::vector<Tensor *> Csra_Head_Layer::getStateTensors()
+{
+    std::vector<Tensor *> state;
+    for (auto &sl : score_linears)
+    {
+        if (sl)
+        {
+            auto ls = sl->getStateTensors();
+            state.insert(state.end(), ls.begin(), ls.end());
+        }
+    }
+    return state;
+}
+
 std::vector<const Tensor *> Csra_Head_Layer::getNoDecayParameters() const
 {
     std::vector<const Tensor *> no_decay;

@@ -1089,6 +1089,10 @@ void asl(const Tensor &prediction, const Tensor &target, Tensor &output,
         prediction, target, output, "ops::loss::asl", true,
         Compute_Pipeline::ASL_LOSS, Compute_Pipeline::ASL_LOSS_FP16,
         [gamma_pos, gamma_neg, clip_margin, epsilon](float a, float y) {
+            if (y < 0.0f)
+            {
+                return 0.0f;
+            }
             const float p = std::clamp(a, epsilon, 1.0f - epsilon);
             float pos_loss = 0.0f;
             if (y > 0.0f)
@@ -1117,7 +1121,7 @@ void asl(const Tensor &prediction, const Tensor &target, Tensor &output,
 }
 
 void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output,
-                 float gamma_pos, float gamma_neg, float clip_margin, float epsilon, Execution_Engine *engine_ptr)
+                 float gamma_pos, float gamma_neg, float clip_margin, float epsilon, Execution_Engine *engine_ptr, size_t valid_elements_override)
 {
     if (!prediction.getImplementation() || !target.getImplementation()) return;
 
@@ -1125,6 +1129,25 @@ void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output,
     validateAslParams(gamma_pos, gamma_neg, clip_margin, epsilon, "ops::loss::aslGradient");
 
     const float eff_eps = (prediction.getDataType() == Data_Type::FLOAT16) ? std::max(epsilon, 1e-4f) : epsilon;
+    float cpu_inv_scale = -1.0f;
+    if (valid_elements_override > 0)
+    {
+        cpu_inv_scale = 1.0f / static_cast<float>(valid_elements_override);
+    }
+    else if (prediction.getExecutionTarget() == Execution_Target::CPU)
+    {
+        const auto &t_vals = target.getData();
+        size_t valid_cnt = 0;
+        for (float v : t_vals)
+        {
+            if (!std::isnan(v) && v >= 0.0f)
+            {
+                ++valid_cnt;
+            }
+        }
+        cpu_inv_scale = (valid_cnt > 0) ? (1.0f / static_cast<float>(valid_cnt)) : 0.0f;
+    }
+
     struct Constants
     {
         uint32_t total_elements;
@@ -1137,11 +1160,16 @@ void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output,
     runElementwiseLossGradient(
         prediction, target, output, "ops::loss::aslGradient",
         Compute_Pipeline::ASL_GRADIENT, Compute_Pipeline::ASL_GRADIENT_FP16,
-        [gamma_pos, gamma_neg, clip_margin, eff_eps](float raw_p, float y, float inv_total_elements) {
+        [gamma_pos, gamma_neg, clip_margin, eff_eps, cpu_inv_scale](float raw_p, float y, float inv_total_elements) {
             if (std::isnan(raw_p) || std::isnan(y))
             {
                 return raw_p + y;
             }
+            if (y < 0.0f)
+            {
+                return 0.0f;
+            }
+            const float eff_inv = (cpu_inv_scale >= 0.0f) ? cpu_inv_scale : inv_total_elements;
             const float p = std::clamp(raw_p, eff_eps, 1.0f - eff_eps);
 
             float dL_pos = 0.0f;
@@ -1182,10 +1210,13 @@ void aslGradient(const Tensor &prediction, const Tensor &target, Tensor &output,
                 }
             }
 
-            return (y * dL_pos + (1.0f - y) * dL_neg) * inv_total_elements;
+            return (y * dL_pos + (1.0f - y) * dL_neg) * eff_inv;
         },
-        [gamma_pos, gamma_neg, clip_margin, epsilon](uint32_t total, float inv_total_elements) {
-            return Constants{total, gamma_pos, gamma_neg, clip_margin, epsilon, inv_total_elements};
+        [gamma_pos, gamma_neg, clip_margin, epsilon, valid_elements_override](uint32_t total, float inv_total_elements) {
+            const float gpu_inv = (valid_elements_override > 0)
+                ? (1.0f / static_cast<float>(valid_elements_override))
+                : inv_total_elements;
+            return Constants{total, gamma_pos, gamma_neg, clip_margin, epsilon, gpu_inv};
         },
         engine_ptr);
 }

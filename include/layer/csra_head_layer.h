@@ -182,6 +182,7 @@ public:
 
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() override;
     std::vector<const Tensor *> getNoDecayParameters() const override;
+    std::vector<Tensor *> getStateTensors() override;
 
     const Tensor &getInput() const override { return input_tensor; }
     const Tensor &getOutput() const override { return output_tensor; }

@@ -442,6 +442,33 @@ std::vector<std::pair<Tensor *, Tensor *>> Res_Net_Block_2d_Layer::getParameters
         return total_params;
     }
 
+std::vector<Tensor *> Res_Net_Block_2d_Layer::getStateTensors()
+{
+    std::vector<Tensor *> state;
+    for (auto &layer : main_branch)
+    {
+        if (layer)
+        {
+            auto ls = layer->getStateTensors();
+            state.insert(state.end(), ls.begin(), ls.end());
+        }
+    }
+    for (auto &layer : shortcut_branch)
+    {
+        if (layer)
+        {
+            auto ls = layer->getStateTensors();
+            state.insert(state.end(), ls.begin(), ls.end());
+        }
+    }
+    if (post_activation)
+    {
+        auto ls = post_activation->getStateTensors();
+        state.insert(state.end(), ls.begin(), ls.end());
+    }
+    return state;
+}
+
 std::vector<const Tensor *> Res_Net_Block_2d_Layer::getNoDecayParameters() const
 {
         std::vector<const Tensor *> total_no_decay;

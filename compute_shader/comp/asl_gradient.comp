@@ -53,6 +53,15 @@ void main() {
     float y = target_data[global_idx];
 #endif
 
+    if (y < 0.0f) {
+#ifdef USE_FP16
+        grad_data[global_idx] = float16_t(0.0f);
+#else
+        grad_data[global_idx] = 0.0f;
+#endif
+        return;
+    }
+
     float dL_pos = 0.0f;
     if (y > 0.0f) {
         float pt = 1.0f - p;

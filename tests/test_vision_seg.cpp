@@ -1,4 +1,8 @@
 #include "test_common.h"
+#include "helper/safetensors_codec.h"
+#include "ops/optimizer/ema.h"
+#include "ops/reduction/reduction.h"
+#include "optimizer/model_ema.h"
 
 namespace TestDiceBceCost
 {
@@ -1306,7 +1310,9 @@ bool testGradientClipping()
     Tensor grad_gpu(Shape{1, 1, 16, 16}, std::vector<float>(256, 10.0f), Execution_Target::VULKAN_GPU);
     net_gpu.backward(grad_gpu, true);
 
-    net_gpu.clipGradients(1.0f);
+    float pre_norm_gpu = net_gpu.clipGradients(1.0f);
+    if (!std::isfinite(pre_norm_gpu) || pre_norm_gpu <= 1.0f) return false;
+
     auto pairs_gpu = net_gpu.getParametersAndGradients();
     double sum_sq_gpu = 0.0;
     for (auto &[p, g] : pairs_gpu)
@@ -1317,7 +1323,74 @@ bool testGradientClipping()
         }
     }
     float post_norm_gpu = static_cast<float>(std::sqrt(sum_sq_gpu));
-    return (std::abs(post_norm_gpu - 1.0f) <= 1e-2f);
+    if (std::abs(post_norm_gpu - 1.0f) > 1e-2f) return false;
+
+    net_gpu.resetGradients();
+    net_gpu.forward(in_gpu);
+    net_gpu.backward(grad_gpu, true);
+    float unclipped_norm_gpu = net_gpu.clipGradients(1e9f);
+    if (!std::isfinite(unclipped_norm_gpu) || unclipped_norm_gpu <= 1.0f) return false;
+
+    double ref_sum_sq_gpu = 0.0;
+    for (auto &[p, g] : net_gpu.getParametersAndGradients())
+    {
+        if (g && !g->isEmpty())
+        {
+            for (float v : g->getData()) ref_sum_sq_gpu += static_cast<double>(v) * static_cast<double>(v);
+        }
+    }
+    float ref_norm_gpu = static_cast<float>(std::sqrt(ref_sum_sq_gpu));
+    if (std::abs(unclipped_norm_gpu - ref_norm_gpu) > 1e-3f * std::max(1.0f, ref_norm_gpu)) return false;
+
+    {
+        auto vec_a = generateRandomNormalVector(1029, 0.0f, 1.5f, 777);
+        auto vec_b = generateRandomNormalVector(513, -0.25f, 0.75f, 888);
+        Tensor cpu_a(Shape{1, 1029}, vec_a, Execution_Target::CPU);
+        Tensor cpu_b(Shape{1, 513}, vec_b, Execution_Target::CPU);
+        Tensor gpu_a(Shape{1, 1029}, vec_a, Execution_Target::VULKAN_GPU);
+        Tensor gpu_b(Shape{1, 513}, vec_b, Execution_Target::VULKAN_GPU);
+
+        double cpu_single = cpu_a.sumOfSquares();
+        double gpu_single = gpu_a.sumOfSquares();
+        if (!std::isfinite(gpu_single) || std::abs(gpu_single - cpu_single) > 1e-4 * std::max(1.0, cpu_single))
+        {
+            return false;
+        }
+
+        const std::array<const Tensor *, 2> cpu_span{&cpu_a, &cpu_b};
+        const std::array<const Tensor *, 2> gpu_span{&gpu_a, &gpu_b};
+        double cpu_multi = ops::reduction::sumOfSquares(cpu_span);
+        double gpu_multi = ops::reduction::sumOfSquares(gpu_span);
+        if (!std::isfinite(gpu_multi) || std::abs(gpu_multi - cpu_multi) > 1e-4 * std::max(1.0, cpu_multi))
+        {
+            return false;
+        }
+
+        std::vector<float> nan_vec(300, 1.0f);
+        nan_vec[299] = std::numeric_limits<float>::quiet_NaN();
+        Tensor gpu_nan(Shape{1, 300}, nan_vec, Execution_Target::VULKAN_GPU);
+        if (!std::isnan(gpu_nan.sumOfSquares()))
+        {
+            return false;
+        }
+    }
+
+    auto nan_pairs = net_gpu.getParametersAndGradients();
+    bool injected_nan = false;
+    for (auto &[p, g] : nan_pairs)
+    {
+        if (g && !g->isEmpty() && g->getTotalElements() > 0)
+        {
+            std::vector<float> nan_buf(g->getTotalElements(), 1.0f);
+            nan_buf[0] = std::numeric_limits<float>::quiet_NaN();
+            *g = Tensor(g->getShape(), nan_buf, Execution_Target::VULKAN_GPU);
+            injected_nan = true;
+            break;
+        }
+    }
+    if (!injected_nan) return false;
+    float nan_norm_gpu = net_gpu.clipGradients(1.0f);
+    return std::isnan(nan_norm_gpu);
 }
 
 bool testGpuMixedPrecisionStability()
@@ -1745,12 +1818,10 @@ bool runSuite()
         }
     }
 
-    // Joint Image + Mask spatial alignment check (pure H-flip and combined affine)
     constexpr uint32_t gw = 8;
     constexpr uint32_t gh = 8;
     std::vector<uint8_t> syn_img(gh * gw, 20);
     std::vector<float> syn_mask(gh * gw, 0.0f);
-    // Asymmetric fiducial point at (x=1, y=2)
     syn_img[2 * gw + 1] = 240;
     syn_mask[2 * gw + 1] = 1.0f;
 
@@ -1885,7 +1956,6 @@ bool testMultiScaleParityAndSerialization()
         }
     }
 
-    // Serialization round-trip via Neural_Network (saveInference/loadInference + saveTrainingCheckpoint/loadTrainingCheckpoint)
     const auto bin_path = makeUniqueTestTempPath("test_csra_inf", ".bin");
     const auto nnck_path = makeUniqueTestTempPath("test_csra_ckpt", ".nnck");
     Scoped_Temp_File_Guard guard({bin_path.string(), nnck_path.string()});
@@ -1994,7 +2064,6 @@ bool testResnet18TransferFreezeUnfreezeAndGradcam()
         return false;
     }
 
-    // Phase 1 Freeze: backbone weights stay identical while CSRA head weights update
     csra_bb->setTrainable(true);
     const auto bb_params_before = csra_bb->getParametersAndGradients();
     const auto stem_w0 = bb_params_before[0].first->getData();
@@ -2019,7 +2088,6 @@ bool testResnet18TransferFreezeUnfreezeAndGradcam()
         return false;
     }
 
-    // Phase 2 Unfreeze: backbone weights update on next step
     csra_bb->setTrainable(true);
     csra_bb->setTrainingMode(true);
     {
@@ -2037,7 +2105,6 @@ bool testResnet18TransferFreezeUnfreezeAndGradcam()
         return false;
     }
 
-    // Gradcam_Engine compatibility on 2-layer ResNet-18 + CSRA model
     csra_net->setTrainingMode(false);
     Tensor single_x(Shape{1, 64, 64, 2}, std::vector<float>(x_raw.begin(), x_raw.begin() + 64 * 64 * 2), Execution_Target::CPU);
     Gradcam_Engine gradcam(*csra_net);
@@ -2050,9 +2117,806 @@ bool testResnet18TransferFreezeUnfreezeAndGradcam()
     return true;
 }
 
+bool testMultiScaleResNet34DAndSafeTensors()
+{
+    auto add_conv = [](std::vector<safetensors_codec::Safetensors_Write_Entry> &entries,
+                       const std::string &name, size_t oc, size_t ic, size_t k, float base_val) {
+        std::vector<float> w(oc * ic * k * k);
+        for (size_t o = 0; o < oc; ++o)
+        {
+            for (size_t c = 0; c < ic; ++c)
+            {
+                for (size_t p = 0; p < k * k; ++p)
+                {
+                    const size_t idx = ((o * ic + c) * k * k) + p;
+                    w[idx] = (ic == 3 && name == "conv1.0.weight")
+                        ? static_cast<float>(c + 1)
+                        : base_val + 0.001f * static_cast<float>((idx % 17));
+                }
+            }
+        }
+        entries.push_back(safetensors_codec::makeEntryFromF32(name, { oc, ic, k, k }, w));
+    };
+    auto add_bn = [](std::vector<safetensors_codec::Safetensors_Write_Entry> &entries,
+                     const std::string &pfx, size_t c) {
+        std::vector<float> gamma(c, 1.25f);
+        std::vector<float> beta(c, -0.1f);
+        std::vector<float> rm(c, 0.05f);
+        std::vector<float> rv(c, 0.90f);
+        entries.push_back(safetensors_codec::makeEntryFromF32(pfx + ".weight", { c }, gamma));
+        entries.push_back(safetensors_codec::makeEntryFromF32(pfx + ".bias", { c }, beta));
+        entries.push_back(safetensors_codec::makeEntryFromF32(pfx + ".running_mean", { c }, rm));
+        entries.push_back(safetensors_codec::makeEntryFromF32(pfx + ".running_var", { c }, rv));
+    };
+
+    std::vector<safetensors_codec::Safetensors_Write_Entry> st_entries;
+    add_conv(st_entries, "conv1.0.weight", 32, 3, 3, 0.02f);
+    add_bn(st_entries, "conv1.1", 32);
+    add_conv(st_entries, "conv1.3.weight", 32, 32, 3, 0.02f);
+    add_bn(st_entries, "conv1.4", 32);
+    add_conv(st_entries, "conv1.6.weight", 64, 32, 3, 0.02f);
+    add_bn(st_entries, "bn1", 64);
+
+    constexpr std::array<size_t, 4> depths = { 3, 4, 6, 3 };
+    constexpr std::array<size_t, 4> widths = { 64, 128, 256, 512 };
+    size_t prev_c = 64;
+    for (size_t s = 0; s < 4; ++s)
+    {
+        const size_t oc = widths[s];
+        for (size_t b = 0; b < depths[s]; ++b)
+        {
+            const std::string pfx = std::format("layer{}.{}", s + 1, b);
+            const size_t ic = (b == 0) ? prev_c : oc;
+            add_conv(st_entries, pfx + ".conv1.weight", oc, ic, 3, 0.01f);
+            add_bn(st_entries, pfx + ".bn1", oc);
+            add_conv(st_entries, pfx + ".conv2.weight", oc, oc, 3, 0.01f);
+            add_bn(st_entries, pfx + ".bn2", oc);
+            if (b == 0 && (s > 0 || prev_c != oc))
+            {
+                add_conv(st_entries, pfx + ".downsample.1.weight", oc, prev_c, 1, 0.01f);
+                add_bn(st_entries, pfx + ".downsample.2", oc);
+            }
+        }
+        prev_c = oc;
+    }
+
+    const std::filesystem::path st_path = std::filesystem::temp_directory_path() / "test_resnet34d_synth.safetensors";
+    const std::filesystem::path ckpt_path = std::filesystem::temp_directory_path() / "test_resnet34d_ckpt.nnck";
+    struct Cleanup {
+        std::filesystem::path a, b;
+        ~Cleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove(a, ec);
+            std::filesystem::remove(b, ec);
+        }
+    } cleanup{ st_path, ckpt_path };
+
+    safetensors_codec::writeSafetensorsFile(st_path, st_entries);
+
+    Neural_Network net_cpu(Execution_Target::CPU);
+    auto bb_cpu = std::make_unique<Multi_Scale_ResNet34D_Layer>(64, 64, 2, Execution_Target::CPU, true, true);
+    auto *bb_ptr = bb_cpu.get();
+    if (bb_ptr->getStage2Height() != 8 || bb_ptr->getStage3Height() != 4 || bb_ptr->getStage4Height() != 2)
+    {
+        return false;
+    }
+    const size_t loaded = bb_ptr->loadTimmSafeTensors(st_path);
+    if (loaded != 190)
+    {
+        return false;
+    }
+    const auto stem_w = bb_ptr->getParametersAndGradients()[0].first->getData();
+    if (stem_w.size() != 3 * 3 * 2 * 32)
+    {
+        return false;
+    }
+    if (std::abs(stem_w[0] - 2.0f) > 1e-5f || std::abs(stem_w[32] - 0.0f) > 1e-5f)
+    {
+        return false;
+    }
+
+    net_cpu.addLayer(std::move(bb_cpu));
+    net_cpu.addLayer<Csra_Head_Layer>(
+        std::vector<uint32_t>{ 128, 256, 512 }, 10u,
+        std::vector<uint32_t>{ 8, 4, 2 }, std::vector<uint32_t>{ 8, 4, 2 },
+        0.5f, 0.30f, Execution_Target::CPU, Data_Type::FLOAT32);
+    net_cpu.setCostFunction<Asl_Cost>(0.0f, 2.0f, 0.05f, 1e-7f, Execution_Target::CPU);
+    auto &sched_cpu = net_cpu.setLearningRate<Cosine_Annealing>(1e-4f, 1e-6f, 5);
+    net_cpu.setOptimizer<Adam_Optimizer>(sched_cpu);
+    net_cpu.setTrainingMode(false);
+
+    const auto x_raw = generateRandomNormalVector(2 * 64 * 64 * 2, 0.0f, 0.5f, 434);
+    Tensor x_cpu(Shape{ 2, 64, 64, 2 }, x_raw, Execution_Target::CPU);
+    Tensor out_cpu = net_cpu.forward(x_cpu);
+    if (out_cpu.getShape() != Shape{ 2, 10 })
+    {
+        return false;
+    }
+    const auto out_vals = out_cpu.getData();
+    for (float v : out_vals)
+    {
+        if (!std::isfinite(v)) return false;
+    }
+
+    net_cpu.saveTrainingCheckpoint(ckpt_path.string(), 3);
+    Neural_Network reloaded(Execution_Target::CPU);
+    reloaded.loadTrainingCheckpoint(ckpt_path.string(), 3);
+    reloaded.setTrainingMode(false);
+    Tensor out_rel = reloaded.forward(x_cpu);
+    const auto rel_vals = out_rel.getData();
+    for (size_t i = 0; i < out_vals.size(); ++i)
+    {
+        if (std::abs(out_vals[i] - rel_vals[i]) > 1e-4f) return false;
+    }
+
+    if (hasVulkanDevice())
+    {
+        Neural_Network net_gpu(Execution_Target::VULKAN_GPU);
+        auto bb_gpu = std::make_unique<Multi_Scale_ResNet34D_Layer>(64, 64, 2, Execution_Target::VULKAN_GPU, true, true);
+        bb_gpu->loadTimmSafeTensors(st_path);
+        net_gpu.addLayer(std::move(bb_gpu));
+        net_gpu.addLayer<Csra_Head_Layer>(
+            std::vector<uint32_t>{ 128, 256, 512 }, 10u,
+            std::vector<uint32_t>{ 8, 4, 2 }, std::vector<uint32_t>{ 8, 4, 2 },
+            0.5f, 0.30f, Execution_Target::VULKAN_GPU, Data_Type::FLOAT32);
+        net_gpu.enableMixedPrecision(true);
+        net_gpu.setTrainingMode(true);
+
+        Tensor x_gpu(Shape{ 2, 64, 64, 2 }, x_raw, Execution_Target::VULKAN_GPU);
+        Tensor out_gpu = net_gpu.forward(x_gpu);
+        Tensor g_out(Shape{ 2, 10 }, std::vector<float>(20, 0.1f), Execution_Target::VULKAN_GPU);
+        Tensor g_in = net_gpu.backward(g_out, true);
+        device::synchronize();
+        if (out_gpu.getShape() != Shape{ 2, 10 } || g_in.getShape() != Shape{ 2, 64, 64, 2 })
+        {
+            return false;
+        }
+        for (float v : g_in.getData())
+        {
+            if (!std::isfinite(v)) return false;
+        }
+    }
+    return true;
+}
+
 bool runSuite()
 {
-    return testMultiScaleParityAndSerialization() && testResnet18TransferFreezeUnfreezeAndGradcam();
+    return testMultiScaleParityAndSerialization() &&
+           testResnet18TransferFreezeUnfreezeAndGradcam() &&
+           testMultiScaleResNet34DAndSafeTensors();
+}
+}
+
+namespace TestResNet18Upgrades
+{
+bool testSelectiveIgnorePolicy()
+{
+    using namespace chexlocalize;
+    const auto bin_path = makeUniqueTestTempPath("test_chexpert_uselective", ".bin");
+    Scoped_Temp_File_Guard guard({bin_path.string()});
+    guard.clean();
+
+    constexpr uint32_t total = 1;
+    constexpr uint32_t h = 4;
+    constexpr uint32_t w = 4;
+    constexpr uint32_t c = 1;
+    constexpr uint32_t classes = 14;
+    BinaryHeader hdr{};
+    std::memcpy(hdr.magic, "CHX1", 4);
+    hdr.total_samples = total;
+    hdr.image_height = h;
+    hdr.image_width = w;
+    hdr.channels = c;
+    hdr.num_classes = classes;
+    hdr.record_size = 8u + classes * static_cast<uint32_t>(sizeof(float)) + h * w;
+
+    {
+        std::ofstream out(bin_path, std::ios::binary | std::ios::trunc);
+        if (!out.is_open()) return false;
+        out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        uint32_t orig[2] = {320u, 320u};
+        out.write(reinterpret_cast<const char *>(orig), sizeof(orig));
+        std::array<float, 14> labels{};
+        labels.fill(-1.0f);
+        out.write(reinterpret_cast<const char *>(labels.data()), sizeof(labels));
+        std::array<uint8_t, h * w> pixels{};
+        pixels.fill(128u);
+        out.write(reinterpret_cast<const char *>(pixels.data()), pixels.size());
+        if (!out.good()) return false;
+    }
+
+    CheXpert_Dataset ds(bin_path.string());
+    auto [img, lbl] = ds.getSample(0, Uncertainty_Policy::U_IGNORE_SELECTIVE, true, Execution_Target::CPU);
+    (void)img;
+    const auto vals = lbl.getData();
+    if (vals.size() != 10) return false;
+    const std::array<float, 10> expected = {
+        -1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f
+    };
+    for (size_t i = 0; i < 10; ++i)
+    {
+        if (!nearlyEqual(vals[i], expected[i], 1e-6f))
+        {
+            return false;
+        }
+    }
+    ds.close();
+    return true;
+}
+
+bool testEmaUpdateOpParity()
+{
+    const std::vector<float> init_ema = {1.0f, 2.0f, 3.0f, 4.0f};
+    const std::vector<float> src_vals = {5.0f, 6.0f, 7.0f, 8.0f};
+    const float decay = 0.75f;
+    const std::vector<float> expected = {2.0f, 3.0f, 4.0f, 5.0f};
+
+    Tensor ema_cpu(Shape{2, 2}, init_ema, Data_Type::FLOAT32, Execution_Target::CPU);
+    Tensor src_cpu(Shape{2, 2}, src_vals, Data_Type::FLOAT32, Execution_Target::CPU);
+    ops::optimizer::emaUpdateInPlace(ema_cpu, src_cpu, decay);
+    if (!verifyMatrix(ema_cpu, expected, 1e-6f))
+    {
+        return false;
+    }
+
+    if (hasVulkanDevice())
+    {
+        Tensor ema_gpu(Shape{2, 2}, init_ema, Data_Type::FLOAT32, Execution_Target::VULKAN_GPU);
+        Tensor src_gpu(Shape{2, 2}, src_vals, Data_Type::FLOAT32, Execution_Target::VULKAN_GPU);
+        ops::optimizer::emaUpdateInPlace(ema_gpu, src_gpu, decay);
+        device::synchronize();
+        if (!verifyMatrix(ema_gpu, expected, 1e-6f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testModelEmaAndScopedSwapOnTarget(Execution_Target target)
+{
+    Neural_Network net(target);
+    auto &conv = net.addLayer<Conv2d_Layer>(4, 4, 2, 2, 3, 1, 1, target);
+    auto &bn = net.addLayer<Batch_Norm_2d_Layer>(4, 4, 2, 1e-5f, 0.1f, target);
+    net.addLayer<Global_Avg_Pool_2d_Layer>(4, 4, 2, target);
+    net.addLayer<Linear_Layer>(2, 4, target);
+
+    net.setCostFunction<Huber_Cost>(1.0f, target);
+    auto &sched = net.setLearningRate<Cosine_Annealing>(0.05f, 0.01f, 10);
+    net.setOptimizer<Adam_Optimizer>(sched);
+    net.setTrainingMode(true);
+
+    auto init_state = net.getStateTensors();
+    if (init_state.size() < 2) return false;
+
+    Model_Ema ema(0.992f);
+    ema.initialize(net);
+    if (!ema.isInitialized() || !nearlyEqual(ema.effectiveDecay(), 0.1f, 1e-6f))
+    {
+        return false;
+    }
+
+    const auto init_w = conv.getWeights().getData();
+    const auto init_rm = bn.getRunningMean().getData();
+
+    std::vector<Tensor *> ptrs_before;
+    for (const auto &p : net.getParametersAndGradients()) ptrs_before.push_back(p.first);
+    auto state_ptrs_before = net.getStateTensors();
+
+    const std::vector<float> x_vals = generateRandomVector(2u * 4u * 4u * 2u, 0.5f, 2.5f, 42);
+    const std::vector<float> y_vals(2u * 4u, 0.5f);
+    Tensor x(Shape{2, 4, 4, 2}, x_vals, target);
+    Tensor y(Shape{2, 4}, y_vals, target);
+
+    for (int step = 0; step < 2; ++step)
+    {
+        net.resetGradients();
+        Tensor out = net.forward(x);
+        Tensor grad = net.getCostFunction().computeGradient(out, y);
+        net.backward(grad, true);
+        if (target == Execution_Target::VULKAN_GPU) device::executeGraph();
+        net.getOptimizer().step(net.getParametersAndGradients(), 1.0f);
+        net.invalidateLayerWeightCaches();
+        ema.update(net);
+        if (target == Execution_Target::VULKAN_GPU) device::synchronize();
+        net.reset();
+    }
+
+    if (ema.getNumUpdates() != 2 || !nearlyEqual(ema.effectiveDecay(), 3.0f / 12.0f, 1e-6f))
+    {
+        return false;
+    }
+
+    const auto live_w = conv.getWeights().getData();
+    const auto live_rm = bn.getRunningMean().getData();
+    bool weights_changed = false;
+    bool bn_mean_changed = false;
+    for (size_t i = 0; i < live_w.size(); ++i)
+    {
+        if (std::abs(live_w[i] - init_w[i]) > 1e-5f) weights_changed = true;
+    }
+    for (size_t i = 0; i < live_rm.size(); ++i)
+    {
+        if (std::abs(live_rm[i] - init_rm[i]) > 1e-5f) bn_mean_changed = true;
+    }
+    if (!weights_changed || !bn_mean_changed)
+    {
+        return false;
+    }
+
+    {
+        Scoped_Ema_Swap ema_guard(ema, net);
+        if (!ema.isSwappedIn()) return false;
+
+        std::vector<Tensor *> ptrs_during;
+        for (const auto &p : net.getParametersAndGradients()) ptrs_during.push_back(p.first);
+        auto state_ptrs_during = net.getStateTensors();
+        if (ptrs_during != ptrs_before || state_ptrs_during != state_ptrs_before)
+        {
+            return false;
+        }
+
+        const auto ema_w = conv.getWeights().getData();
+        const auto ema_rm = bn.getRunningMean().getData();
+        bool ema_differs_from_live = false;
+        bool ema_bn_differs_from_live = false;
+        for (size_t i = 0; i < ema_w.size(); ++i)
+        {
+            if (std::abs(ema_w[i] - live_w[i]) > 1e-5f) ema_differs_from_live = true;
+        }
+        for (size_t i = 0; i < ema_rm.size(); ++i)
+        {
+            if (std::abs(ema_rm[i] - live_rm[i]) > 1e-5f) ema_bn_differs_from_live = true;
+        }
+        if (!ema_differs_from_live || !ema_bn_differs_from_live)
+        {
+            return false;
+        }
+
+        net.setTrainingMode(false);
+        Tensor eval_out = net.forward(x);
+        if (target == Execution_Target::VULKAN_GPU) device::synchronize();
+        if (eval_out.getShape() != Shape{2, 4}) return false;
+        net.reset();
+    }
+
+    if (ema.isSwappedIn()) return false;
+    const auto restored_w = conv.getWeights().getData();
+    const auto restored_rm = bn.getRunningMean().getData();
+    if (computeMaxAbsDiff(live_w, restored_w) > 1e-6 || computeMaxAbsDiff(live_rm, restored_rm) > 1e-6)
+    {
+        return false;
+    }
+    return true;
+}
+
+bool runSuite()
+{
+    if (!testSelectiveIgnorePolicy()) return false;
+    if (!testEmaUpdateOpParity()) return false;
+    if (!testModelEmaAndScopedSwapOnTarget(Execution_Target::CPU)) return false;
+    if (hasVulkanDevice() && !testModelEmaAndScopedSwapOnTarget(Execution_Target::VULKAN_GPU)) return false;
+    return true;
+}
+}
+
+namespace TestXaiUpgrades
+{
+bool testInputGradModulatedHiResCam2ChAnd1Ch()
+{
+    using namespace chexlocalize;
+
+    const auto x_2ch_raw = generateRandomVector(64 * 64 * 2, -1.0f, 1.0f, 501);
+    Tensor x_2ch(Shape{1, 64, 64, 2}, x_2ch_raw, Execution_Target::CPU);
+    auto net_2ch = CheXpert_Classifier::buildCsraModel(Execution_Target::CPU, 2, 64, 64, 0.5f, 0.0f);
+    net_2ch->setTrainingMode(false);
+
+    Gradcam_Engine gc_2ch(*net_2ch);
+    const std::array<size_t, 3> classes = {0, 7, 9};
+    const auto hms_2ch_64 = gc_2ch.generateMultiHeatmaps(x_2ch, classes, 64, 64);
+    if (hms_2ch_64.size() != 3)
+    {
+        return false;
+    }
+    for (const auto &hm : hms_2ch_64)
+    {
+        if (hm.size() != 64 * 64)
+        {
+            return false;
+        }
+        for (float v : hm)
+        {
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f)
+            {
+                return false;
+            }
+        }
+    }
+
+    const std::array<size_t, 2> thin_classes = {7, 9};
+    const auto hms_2ch_32 = gc_2ch.generateMultiHeatmaps(x_2ch, thin_classes, 32, 32);
+    if (hms_2ch_32.size() != 2 || hms_2ch_32[0].size() != 32 * 32 || hms_2ch_32[1].size() != 32 * 32)
+    {
+        return false;
+    }
+    for (const auto &hm : hms_2ch_32)
+    {
+        for (float v : hm)
+        {
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f)
+            {
+                return false;
+            }
+        }
+    }
+
+    GradcamConfig plain_cfg = gc_2ch.getConfig();
+    plain_cfg.method = Cam_Method::HI_RES_CAM;
+    gc_2ch.setConfig(plain_cfg);
+    const auto hms_plain = gc_2ch.generateMultiHeatmaps(x_2ch, thin_classes, 64, 64);
+    if (hms_plain.size() != 2 || hms_plain[0].size() != 64 * 64 || hms_plain[1].size() != 64 * 64)
+    {
+        return false;
+    }
+
+    const auto x_1ch_raw = generateRandomVector(64 * 64, -1.0f, 1.0f, 502);
+    Tensor x_1ch(Shape{1, 64, 64, 1}, x_1ch_raw, Execution_Target::CPU);
+    auto net_1ch = CheXpert_Classifier::buildCsraModel(Execution_Target::CPU, 1, 64, 64, 0.5f, 0.0f);
+    net_1ch->setTrainingMode(false);
+
+    Gradcam_Engine gc_1ch(*net_1ch);
+    const auto hms_1ch = gc_1ch.generateMultiHeatmaps(x_1ch, classes, 64, 64);
+    if (hms_1ch.size() != 3)
+    {
+        return false;
+    }
+    for (const auto &hm : hms_1ch)
+    {
+        if (hm.size() != 64 * 64)
+        {
+            return false;
+        }
+        for (float v : hm)
+        {
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f)
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool testInputGradFallbackGuard()
+{
+    using namespace chexlocalize;
+
+    const std::vector<float> cam_s2(8 * 8, 1.0f);
+    std::vector<float> out;
+
+    Tensor empty_grad(0, 0, Execution_Target::CPU);
+    if (Gradcam_Engine::tryModulateThinStructureWithInputGrad(cam_s2, 8, 8, empty_grad, 16, 16, 2, 0.7f, 16, 16, out))
+    {
+        return false;
+    }
+
+    Tensor bad_spatial(Shape{1, 8, 8, 2}, std::vector<float>(8 * 8 * 2, 1.0f), Execution_Target::CPU);
+    if (Gradcam_Engine::tryModulateThinStructureWithInputGrad(cam_s2, 8, 8, bad_spatial, 16, 16, 2, 0.7f, 16, 16, out))
+    {
+        return false;
+    }
+
+    Tensor bad_channels(Shape{1, 16, 16, 1}, std::vector<float>(16 * 16, 1.0f), Execution_Target::CPU);
+    if (Gradcam_Engine::tryModulateThinStructureWithInputGrad(cam_s2, 8, 8, bad_channels, 16, 16, 2, 0.7f, 16, 16, out))
+    {
+        return false;
+    }
+
+    std::vector<float> nhwc_buf(16 * 16 * 2, 0.0f);
+    for (size_t y = 0; y < 16; ++y)
+    {
+        for (size_t x = 0; x < 16; ++x)
+        {
+            const size_t p = y * 16 + x;
+            if (x == 5)
+            {
+                nhwc_buf[p * 2 + 0] = 1.0f;
+            }
+            if (x == 12)
+            {
+                nhwc_buf[p * 2 + 1] = 100.0f;
+            }
+        }
+    }
+    Tensor g_2ch(Shape{1, 16, 16, 2}, std::move(nhwc_buf), Execution_Target::CPU);
+    if (!Gradcam_Engine::tryModulateThinStructureWithInputGrad(cam_s2, 8, 8, g_2ch, 16, 16, 2, 0.7f, 16, 16, out))
+    {
+        return false;
+    }
+    if (out.size() != 16 * 16)
+    {
+        return false;
+    }
+    const float wire_val = out[8 * 16 + 5];
+    const float decoy_val = out[8 * 16 + 12];
+    if (wire_val <= 0.90f || decoy_val >= 0.35f)
+    {
+        return false;
+    }
+
+    std::vector<float> flat_buf(16 * 16, 0.0f);
+    for (size_t y = 0; y < 16; ++y)
+    {
+        flat_buf[y * 16 + 3] = 2.0f;
+    }
+    Tensor g_flat(Shape{1, 16 * 16}, std::move(flat_buf), Execution_Target::CPU);
+    std::vector<float> out_resized;
+    if (!Gradcam_Engine::tryModulateThinStructureWithInputGrad(cam_s2, 8, 8, g_flat, 16, 16, 1, 0.7f, 32, 32, out_resized))
+    {
+        return false;
+    }
+    if (out_resized.size() != 32 * 32)
+    {
+        return false;
+    }
+    for (float v : out_resized)
+    {
+        if (!std::isfinite(v) || v < 0.0f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testDisplayNoiseGatedGamma()
+{
+    using namespace chexlocalize;
+
+    std::vector<float> h(100, 0.0f);
+    for (size_t i = 0; i < 50; ++i) h[i] = 0.06f;
+    for (size_t i = 50; i < 70; ++i) h[i] = 0.25f;
+    for (size_t i = 70; i < 90; ++i) h[i] = 0.50f;
+    for (size_t i = 90; i < 100; ++i) h[i] = 1.0f;
+
+    Quaternion_Blender::applyDisplayNoiseGatedGamma(h, 0.08f, 0.55f);
+    for (size_t i = 0; i < 50; ++i)
+    {
+        if (h[i] != 0.0f) return false;
+    }
+    if (h[50] <= 0.30f || h[50] >= h[70]) return false;
+    if (std::fabs(h[95] - 1.0f) > 1e-4f) return false;
+
+    std::vector<float> sparse(100, 0.0f);
+    sparse[10] = 0.50f;
+    sparse[11] = 0.50f;
+    sparse[12] = 0.50f;
+    sparse[13] = 0.50f;
+    sparse[14] = 1.00f;
+    Quaternion_Blender::applyDisplayNoiseGatedGamma(sparse, 0.08f, 0.55f);
+    if (sparse[0] != 0.0f || sparse[10] <= 0.60f || std::fabs(sparse[14] - 1.0f) > 1e-4f)
+    {
+        return false;
+    }
+
+    std::vector<float> bad = {
+        0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()
+    };
+    Quaternion_Blender::applyDisplayNoiseGatedGamma(bad, 0.08f, 0.55f);
+    for (float v : bad)
+    {
+        if (!std::isfinite(v) || v != 0.0f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testDashboardProbThrAndBackwardCompat()
+{
+    using namespace chexlocalize;
+
+    const uint32_t h = 32;
+    const uint32_t w = 32;
+    const std::vector<uint8_t> orig(h * w, 128);
+    const std::vector<std::vector<float>> heatmaps(10, std::vector<float>(h * w, 0.0f));
+    Quaternion_Blender blender;
+
+    DashboardAnnotation annot_legacy;
+    annot_legacy.sample_key = "case_xai";
+    annot_legacy.threshold = -1.0f;
+    annot_legacy.task_ious.fill(-1.0);
+    annot_legacy.is_positive.fill(false);
+    annot_legacy.is_positive[9] = true;
+    annot_legacy.max_activations.fill(0.10f);
+    annot_legacy.max_activations[9] = 0.85f;
+
+    uint32_t dh_leg = 0;
+    uint32_t dw_leg = 0;
+    const auto dash_legacy = blender.createAnnotatedDashboard(heatmaps, orig, h, w, annot_legacy, dh_leg, dw_leg);
+    if (dh_leg == 0 || dw_leg == 0 || dash_legacy.size() != static_cast<size_t>(dh_leg) * dw_leg * 3)
+    {
+        return false;
+    }
+
+    DashboardAnnotation annot_gt = annot_legacy;
+    annot_gt.task_ious[9] = 0.72;
+    annot_gt.class_thresholds.fill(0.50f);
+    uint32_t dh_gt = 0;
+    uint32_t dw_gt = 0;
+    const auto dash_gt = blender.createAnnotatedDashboard(heatmaps, orig, h, w, annot_gt, dh_gt, dw_gt);
+    if (dh_gt != dh_leg || dw_gt != dw_leg || dash_gt == dash_legacy)
+    {
+        return false;
+    }
+
+    DashboardAnnotation annot_prob = annot_legacy;
+    annot_prob.class_thresholds.fill(0.45f);
+    annot_prob.max_activations[9] = 0.88f;
+    uint32_t dh_prob = 0;
+    uint32_t dw_prob = 0;
+    const auto dash_prob = blender.createAnnotatedDashboard(heatmaps, orig, h, w, annot_prob, dh_prob, dw_prob);
+    if (dh_prob != dh_leg || dw_prob != dw_leg || dash_prob == dash_legacy || dash_prob == dash_gt)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool testMultiScaleFusionSmoothGradAndBorderTaper()
+{
+    using namespace chexlocalize;
+
+    const std::vector<float> cam_s2(8 * 8, 1.0f);
+    std::vector<float> border_buf(32 * 32, 0.0f);
+    for (size_t y = 0; y < 32; ++y)
+    {
+        for (size_t x = 0; x < 32; ++x)
+        {
+            if (y == 31)
+            {
+                border_buf[y * 32 + x] = 10.0f;
+            }
+            else if (x == 16 && y >= 6 && y <= 25)
+            {
+                border_buf[y * 32 + x] = 1.0f;
+            }
+        }
+    }
+    Tensor g_border(Shape{1, 32, 32, 1}, std::move(border_buf), Execution_Target::CPU);
+    std::vector<float> out_taper;
+    if (!Gradcam_Engine::tryModulateThinStructureWithInputGrad(
+            cam_s2, 8, 8, g_border, 32, 32, 1, 0.85f, 32, 32, out_taper, 4))
+    {
+        return false;
+    }
+    if (out_taper.size() != 32 * 32)
+    {
+        return false;
+    }
+    if (out_taper[31 * 32 + 10] >= 0.20f || out_taper[16 * 32 + 16] <= 0.75f)
+    {
+        return false;
+    }
+
+    std::vector<float> cb_buf(32 * 32, 0.0f);
+    constexpr float half_pi = 1.57079632679f;
+    for (size_t y = 0; y < 32; ++y)
+    {
+        for (size_t x = 0; x < 32; ++x)
+        {
+            cb_buf[y * 32 + x] =
+                1.0f +
+                0.4f * std::cos(half_pi * static_cast<float>(x)) +
+                0.4f * std::cos(half_pi * static_cast<float>(y));
+        }
+    }
+    Tensor g_cb(Shape{1, 32, 32, 1}, std::move(cb_buf), Execution_Target::CPU);
+    std::vector<float> out_cb;
+    if (!Gradcam_Engine::tryModulateThinStructureWithInputGrad(
+            cam_s2, 8, 8, g_cb, 32, 32, 1, 0.85f, 32, 32, out_cb, 0) ||
+        out_cb.size() != 32 * 32)
+    {
+        return false;
+    }
+    float cb_min = std::numeric_limits<float>::infinity();
+    float cb_max = -std::numeric_limits<float>::infinity();
+    for (size_t y = 4; y <= 27; ++y)
+    {
+        for (size_t x = 4; x <= 27; ++x)
+        {
+            const float v = out_cb[y * 32 + x];
+            cb_min = std::min(cb_min, v);
+            cb_max = std::max(cb_max, v);
+        }
+    }
+    if (!std::isfinite(cb_min) || !std::isfinite(cb_max) || (cb_max - cb_min) > 1e-4f)
+    {
+        return false;
+    }
+
+    const auto x_raw = generateRandomVector(64 * 64 * 2, -1.0f, 1.0f, 709);
+    Tensor x_2ch(Shape{1, 64, 64, 2}, x_raw, Execution_Target::CPU);
+    auto net = CheXpert_Classifier::buildCsraModel(Execution_Target::CPU, 2, 64, 64, 0.5f, 0.0f);
+    net->setTrainingMode(false);
+
+    GradcamConfig cfg;
+    cfg.edge_blend_factor = 0.85f;
+    cfg.enable_multiscale_fusion = true;
+    cfg.smoothgrad_samples = 3;
+    cfg.smoothgrad_sigma = 0.05f;
+    cfg.input_grad_border_margin = 6;
+
+    Gradcam_Engine gc(*net, cfg);
+    const std::array<size_t, 2> targets = {7, 0};
+    const auto hms = gc.generateMultiHeatmaps(x_2ch, targets, 64, 64);
+    if (hms.size() != 2 || hms[0].size() != 64 * 64 || hms[1].size() != 64 * 64)
+    {
+        return false;
+    }
+    for (const auto &hm : hms)
+    {
+        for (float v : hm)
+        {
+            if (!std::isfinite(v) || v < 0.0f || v > 1.0f)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool testEvalModePreservedAcrossCheckpointLoad()
+{
+    using namespace chexlocalize;
+
+    auto net = CheXpert_Classifier::buildCsraModel(Execution_Target::CPU, 2, 64, 64, 0.5f, 0.30f);
+    net->setCostFunction<Asl_Cost>(0.0f, 2.0f, 0.05f, 1e-7f, Execution_Target::CPU);
+    net->setLearningRate<Cosine_Annealing>(1e-3f, 1e-5f, 5);
+    net->setOptimizer<Adam_Optimizer>(net->getLearningRate(), 0.9f, 0.999f, 1e-8f, 1.0f, 1e-4f);
+
+    const auto ckpt_path = makeUniqueTestTempPath("test_eval_preserve", ".nnck");
+    Scoped_Temp_File_Guard guard({ckpt_path.string()});
+    guard.clean();
+    net->saveTrainingCheckpoint(ckpt_path.string(), 5);
+
+    Neural_Network reloaded(Execution_Target::CPU);
+    reloaded.setTrainingMode(false);
+    reloaded.loadTrainingCheckpoint(ckpt_path.string(), 5);
+
+    const auto x_raw = generateRandomVector(64 * 64 * 2, -1.0f, 1.0f, 913);
+    Tensor x(Shape{1, 64, 64, 2}, x_raw, Execution_Target::CPU);
+
+    const auto y0 = reloaded.forward(x).getData();
+    const auto y1 = reloaded.forward(x).getData();
+    const auto y2 = reloaded.forward(x).getData();
+    if (y0.size() != 10 || y1.size() != 10 || y2.size() != 10)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < 10; ++i)
+    {
+        if (!std::isfinite(y0[i]) || y0[i] != y1[i] || y0[i] != y2[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool runSuite()
+{
+    if (!testInputGradModulatedHiResCam2ChAnd1Ch()) return false;
+    if (!testInputGradFallbackGuard()) return false;
+    if (!testDisplayNoiseGatedGamma()) return false;
+    if (!testDashboardProbThrAndBackwardCompat()) return false;
+    if (!testMultiScaleFusionSmoothGradAndBorderTaper()) return false;
+    if (!testEvalModePreservedAcrossCheckpointLoad()) return false;
+    return true;
 }
 }
 
@@ -2065,4 +2929,6 @@ void runVisionSegSuite(Test_Result_Counter &counter)
     counter.record("  NN-UNet Comprehensive Suite (x13): ", TestNnUnet::runSuite());
     counter.record("  CheXpert Dataset (CHX1 I/O):       ", TestCheXpertDataset::runSuite());
     counter.record("  CSRA Head & Transfer Suite:        ", TestCsraHead::runSuite());
+    counter.record("  ResNet18 U-Ignore & EMA Suite:     ", TestResNet18Upgrades::runSuite());
+    counter.record("  XAI GradCAM & Dashboard Suite:     ", TestXaiUpgrades::runSuite());
 }

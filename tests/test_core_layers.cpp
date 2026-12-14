@@ -870,7 +870,63 @@ bool testAslLoss(Execution_Target exec_target)
             Tensor p(Shape{2, 2}, perturbed, exec_target);
             return cost_fn.computeLoss(p, target);
         });
-    return rel_err < 1e-2;
+    if (rel_err >= 1e-2)
+    {
+        return false;
+    }
+
+    Asl_Cost asl_ignore(0.0f, 2.0f, 0.05f, 1e-7f, exec_target);
+    const std::vector<float> ign_pred_vals = {0.80f, 0.25f, 0.60f, 0.15f};
+    const std::vector<float> ign_tgt_vals  = {1.0f, -1.0f, 0.0f, -1.0f};
+    const std::vector<float> clean_pred_vals = {0.80f, 0.60f};
+    const std::vector<float> clean_tgt_vals  = {1.0f, 0.0f};
+
+    Tensor ign_pred(Shape{1, 4}, ign_pred_vals, exec_target);
+    Tensor ign_tgt(Shape{1, 4}, ign_tgt_vals, exec_target);
+    Tensor clean_pred(Shape{1, 2}, clean_pred_vals, exec_target);
+    Tensor clean_tgt(Shape{1, 2}, clean_tgt_vals, exec_target);
+
+    Tensor ign_grad(exec_target);
+    Tensor clean_grad(exec_target);
+    const float ign_loss = asl_ignore.computeLossAndGradient(ign_pred, ign_tgt, ign_grad, 2);
+    const float clean_loss = asl_ignore.computeLossAndGradient(clean_pred, clean_tgt, clean_grad);
+
+    Tensor ign_grad_enq(exec_target);
+    Tensor ign_loss_enq_t(exec_target);
+    asl_ignore.enqueueLossAndGradient(ign_pred, ign_tgt, ign_grad_enq, ign_loss_enq_t, 2);
+    flushIfGpu(exec_target);
+    const float ign_loss_enq = ign_loss_enq_t.getScalar() / 2.0f;
+
+    const auto ign_g = ign_grad.getData();
+    const auto ign_ge = ign_grad_enq.getData();
+    const auto clean_g = clean_grad.getData();
+    if (!nearlyEqual(ign_loss, clean_loss, 1e-5f) ||
+        !nearlyEqual(ign_loss_enq, clean_loss, 1e-5f) ||
+        !nearlyEqual(ign_g[1], 0.0f, 1e-7f) || !nearlyEqual(ign_g[3], 0.0f, 1e-7f) ||
+        !nearlyEqual(ign_ge[1], 0.0f, 1e-7f) || !nearlyEqual(ign_ge[3], 0.0f, 1e-7f) ||
+        !nearlyEqual(ign_g[0], clean_g[0], 1e-5f) || !nearlyEqual(ign_g[2], clean_g[1], 1e-5f) ||
+        !nearlyEqual(ign_ge[0], clean_g[0], 1e-5f) || !nearlyEqual(ign_ge[2], clean_g[1], 1e-5f))
+    {
+        return false;
+    }
+
+    if (exec_target == Execution_Target::VULKAN_GPU)
+    {
+        Tensor fp16_pred(Shape{1, 4}, ign_pred_vals, Data_Type::FLOAT16, Execution_Target::VULKAN_GPU);
+        Tensor fp16_tgt(Shape{1, 4}, ign_tgt_vals, Data_Type::FLOAT16, Execution_Target::VULKAN_GPU);
+        Tensor fp16_grad(Execution_Target::VULKAN_GPU);
+        const float fp16_loss = asl_ignore.computeLossAndGradient(fp16_pred, fp16_tgt, fp16_grad, 2);
+        flushIfGpu(exec_target);
+        const auto fp16_g = fp16_grad.getData();
+        if (!nearlyEqual(fp16_loss, clean_loss, 5e-3f) ||
+            !nearlyEqual(fp16_g[1], 0.0f, 1e-6f) || !nearlyEqual(fp16_g[3], 0.0f, 1e-6f) ||
+            !nearlyEqual(fp16_g[0], clean_g[0], 5e-3f) || !nearlyEqual(fp16_g[2], clean_g[1], 5e-3f))
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 bool testAvgPool2dLayer(Execution_Target exec_target)

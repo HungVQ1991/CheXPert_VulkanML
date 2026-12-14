@@ -69,6 +69,7 @@ public:
     void loadCheckpoint(std::ifstream &_input_file_stream) override;
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() override;
     std::vector<const Tensor *> getNoDecayParameters() const override { return { &gamma, &beta }; }
+    std::vector<Tensor *> getStateTensors() override { return { &running_mean, &running_variance }; }
 
     const Tensor &getWeightsGradient() const override { return gamma_gradient_tensor; }
     const Tensor &getGammaGradient() const noexcept { return gamma_gradient_tensor; }

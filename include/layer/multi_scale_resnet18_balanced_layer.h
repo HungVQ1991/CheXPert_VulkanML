@@ -155,6 +155,7 @@ public:
 
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() override;
     std::vector<const Tensor *> getNoDecayParameters() const override;
+    std::vector<Tensor *> getStateTensors() override;
     void zeroInitLastBatchNorm();
 
     const Tensor &getInput() const override { return input_tensor; }

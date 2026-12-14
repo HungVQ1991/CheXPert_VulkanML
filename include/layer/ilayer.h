@@ -45,7 +45,8 @@ enum class Layer_Type : uint32_t
     MULTI_SCALE_RESNET_18 = 23,
     AVG_POOL_2D = 24,
     CSRA_HEAD = 25,
-    LAYER_TYPE_END = 26
+    MULTI_SCALE_RESNET_34D = 26,
+    LAYER_TYPE_END = 27
 };
 
 enum class Hook_Type
@@ -159,6 +160,7 @@ public:
     virtual const Tensor &getOutput() const { return emptyTensor(); }
     virtual std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() { return {}; }
     virtual std::vector<const Tensor *> getNoDecayParameters() const { return {}; }
+    virtual std::vector<Tensor *> getStateTensors() { return {}; }
     virtual Execution_Target getExecutionTarget() const = 0;
     virtual Layer_Type getLayerType() const = 0;
     virtual bool isAccumulated() const noexcept { return is_accumulated; }

@@ -51,7 +51,8 @@ public:
     float computeLoss(const Tensor &_prediction_matrix, const Tensor &_target_matrix) const override;
     Tensor computeGradient(const Tensor &_prediction_matrix, const Tensor &_target_matrix) const override;
     float computeLossAndGradient(const Tensor& prediction_tensor, const Tensor& target_tensor, Tensor& gradient_out) const override;
-    void enqueueLossAndGradient(const Tensor& prediction_tensor, const Tensor& target_tensor, Tensor& gradient_out, Tensor& loss_out) const;
+    float computeLossAndGradient(const Tensor& prediction_tensor, const Tensor& target_tensor, Tensor& gradient_out, size_t valid_elements) const;
+    void enqueueLossAndGradient(const Tensor& prediction_tensor, const Tensor& target_tensor, Tensor& gradient_out, Tensor& loss_out, size_t valid_elements = 0) const;
 
     void saveCheckpoint(std::ostream &_output_file_stream) const override
     {

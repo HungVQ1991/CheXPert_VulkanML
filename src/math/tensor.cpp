@@ -27,6 +27,7 @@
 #include "ops/normalization/batchnorm.h"
 #include "ops/activation/activation.h"
 #include "ops/linear/linear.h"
+#include "ops/reduction/reduction.h"
 
 namespace
 {
@@ -988,6 +989,11 @@ float Tensor::getScalar() const
         }
         return sum;
     }
+
+double Tensor::sumOfSquares() const
+{
+    return ops::reduction::sumOfSquares(*this);
+}
 
 std::string Tensor::toString(size_t max_display_rows, size_t max_display_columns) const
 {

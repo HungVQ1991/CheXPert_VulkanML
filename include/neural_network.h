@@ -99,6 +99,7 @@ public:
 
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients();
     std::vector<const Tensor *> getNoDecayParameters() const;
+    std::vector<Tensor *> getStateTensors();
     float clipGradients(float max_norm = 1.0f);
 
     void reset();

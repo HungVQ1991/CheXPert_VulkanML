@@ -1,0 +1,10 @@
+cpu_core 3 0.0120578
+gpu_core 3 0.106055
+engine_systems 3 0.0673187
+vision_seg 8 1.26885
+heavy_unet 3 0.189808
+regressions_w2_w5 3 0.312891
+regressions_w6_w7 3 0.136158
+perf_phases 3 0.121143
+dx_infra 3 0.0711045
+---

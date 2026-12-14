@@ -373,6 +373,25 @@ static std::unique_ptr<ILayer> constructLayerFromConfigImpl(std::ifstream &_inpu
         layer->setLambdaGmp(lambda_gmp);
         return layer;
     }
+    case Layer_Type::MULTI_SCALE_RESNET_34D:
+    {
+        uint32_t height = 0;
+        uint32_t width = 0;
+        uint32_t in_c = 0;
+        uint8_t flags = 0;
+        readChecked(_input_file_stream, height, "Training_Context::constructLayerFromConfig: Truncated MULTI_SCALE_RESNET_34D config");
+        readChecked(_input_file_stream, width, "Training_Context::constructLayerFromConfig: Truncated MULTI_SCALE_RESNET_34D config");
+        readChecked(_input_file_stream, in_c, "Training_Context::constructLayerFromConfig: Truncated MULTI_SCALE_RESNET_34D config");
+        readChecked(_input_file_stream, flags, "Training_Context::constructLayerFromConfig: Truncated MULTI_SCALE_RESNET_34D config");
+        if (height == 0 || width == 0 || in_c == 0)
+        {
+            throw std::runtime_error("Training_Context::constructLayerFromConfig: Invalid MULTI_SCALE_RESNET_34D dimensions");
+        }
+        const bool use_resnet_d = (flags & 0x01) != 0;
+        const bool output_spatial_maps = (flags & 0x40) != 0;
+        return std::make_unique<Multi_Scale_ResNet34D_Layer>(
+            height, width, in_c, _execution_target, use_resnet_d, output_spatial_maps);
+    }
     case Layer_Type::CSRA_HEAD:
     {
         uint32_t num_classes = 0;
