@@ -1,0 +1,120 @@
+# ====================================================================
+# VulkanML - Git Ignore Configuration
+# Chỉ giữ lại thư viện core (include/, src/, compute_shader/)
+# Bỏ qua các file bên ngoài (builds, applications, datasets, temp, IDE)
+# ====================================================================
+
+# --------------------------------------------------------------------
+# 1. Build & Compilation Artifacts
+# --------------------------------------------------------------------
+build/
+bin/
+obj/
+out/
+output/
+temp/
+Group 1/
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.pdb
+*.ilk
+*.exp
+vulkanml_sdk/
+vulkanml_core.dll
+mujoco.dll
+
+# Build system & scripts
+CMakeLists.txt.bak
+compile.bat
+*.bat
+
+# --------------------------------------------------------------------
+# 2. Datasets, Model Weights & Checkpoints
+# --------------------------------------------------------------------
+data/
+assets/
+archive/
+*.bin
+*.nnck
+*.weights
+*.pt
+*.pth
+*.onnx
+
+# --------------------------------------------------------------------
+# 3. Logs, Backups & Temporary Scratch Files
+# --------------------------------------------------------------------
+logs/
+backup/
+*.log
+*.bak
+*.tmp
+*.cache
+MUJOCO_LOG.TXT
+
+# Temporary test shaders in root
+/*.spv
+/*.comp
+
+# Loose shaders in compute_shader root and compiled binaries (rebuilt by compile_shaders)
+compute_shader/*.spv
+compute_shader/spv/*.spv
+
+# --------------------------------------------------------------------
+# 4. External Applications & Non-Core Domains
+# --------------------------------------------------------------------
+# CheXpert / Chest Localization Application
+include/chexlocalize/
+src/chexlocalize/
+apps/chexpert/
+chexpert_thresholds.json
+pack_chest_segmentation.py
+
+# Environment & MuJoCo
+include/environment/
+mujoco/
+
+# Tokenizer Tools & Datasets
+/tokenizer/
+token.cpp
+build_syllable_tokenizer.cpp
+
+# --------------------------------------------------------------------
+# 5. Standalone & Application Files
+# --------------------------------------------------------------------
+apps/*.cpp
+!apps/example.cpp
+reload_model.cpp
+convert.cpp
+include/c_api.cpp
+
+# Python scripts & caches
+__pycache__/
+*.py
+*.py[cod]
+.pytest_cache/
+
+# --------------------------------------------------------------------
+# 6. IDE, Editors, OS & User Configuration
+# --------------------------------------------------------------------
+.vscode/
+.vs/
+.idea/
+.VSCodeCounter/
+.sourcedive/
+.editorconfig
+.prettierrc
+user_preferences.json
+VULKANML_PROJECT_REVIEW.md
+corelib_review.md
+corelib_fix_report.md
+Thumbs.db
+.DS_Store
+*.pptx
+*.docx
+AGENTS.md
+build_release/
