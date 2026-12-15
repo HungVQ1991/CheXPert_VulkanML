@@ -1,0 +1,31 @@
+{
+    "format": "chexpert_thresholds",
+    "version": 1,
+    "num_classes": 10,
+    "thresholds": {
+        "Enlarged Cardiomediastinum": 0.47,
+        "Cardiomegaly": 0.56,
+        "Lung Lesion": 0.23,
+        "Airspace Opacity": 0.9,
+        "Edema": 0.72,
+        "Consolidation": 0.27,
+        "Atelectasis": 0.53,
+        "Pneumothorax": 0.56,
+        "Pleural Effusion": 0.79,
+        "Support Devices": 0.74
+    },
+    "threshold_list": [
+        0.47,
+        0.56,
+        0.23,
+        0.9,
+        0.72,
+        0.27,
+        0.53,
+        0.56,
+        0.79,
+        0.74
+    ],
+    "temperature": 0.6278,
+    "hierarchy_alpha": 0.9
+}

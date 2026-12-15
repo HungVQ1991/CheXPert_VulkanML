@@ -1,6 +1,6 @@
 # CheXpert — VulkanML Medical Vision & Explainable Localization
 
-> An anatomy-aware, native C++23 chest radiograph interpretation and explainable localization framework powered by **Vulkan Compute** — combining Stage 1 Residual Encoder U-Net lung segmentation and Stage 2 Two-Channel `[Image, Mask]` Multi-Scale ResNet-18 / ImageNet-pretrained ResNet-34D classifiers with Multi-Scale CSRA attention, Discriminative LR, GPU Weight EMA, Weighted Cross-Architecture Ensembling (`0.70 ResNet-34D v2 + 0.30 ResNet-18`), Edge-Preserving HiResCAM, and Quaternion SLERP heatmap blending.
+> A native C++23 chest radiograph multi-label classification and explainable localization framework implemented on **Vulkan 1.3 Compute** — combining Stage 1 Residual Encoder U-Net lung segmentation with a Stage 2 Two-Channel `[Image, Mask]` ImageNet-pretrained **Multi-Scale ResNet-34D** backbone + Multi-Scale CSRA head, Discriminative LR, GPU Weight EMA, calibrated 4-view TTA, Multi-Scale HiResCAM, and Quaternion SLERP overlay blending.
 
 ![Language](https://img.shields.io/badge/C%2B%2B-23-blue.svg)
 ![API](https://img.shields.io/badge/Vulkan-1.3-red.svg)
@@ -14,7 +14,7 @@
 
 **CheXpert (VulkanML)** is a self-contained, native C++23 medical imaging system built directly on **Vulkan 1.3 Compute (SPIR-V)** without Python runtimes, PyTorch, TensorFlow, CUDA, or ROCm dependencies during training and inference.
 
-To achieve anatomical grounding without discarding extrapulmonary diagnostic cues (such as *Cardiomegaly*, *Enlarged Cardiomediastinum*, and *Support Devices*), the framework pairs a **Stage 1 Residual Encoder U-Net (`NN_UNet_Layer`)** lung segmenter with **Stage 2 Two-Channel `[Image, Mask]` Multi-Scale ResNet-18 (`Multi_Scale_ResNet18_Balanced_Layer`)** and ImageNet-pretrained **ResNet-34D (`Multi_Scale_ResNet34D_Layer`)** classifiers equipped with a **Multi-Scale CSRA (`Csra_Head_Layer`)** head — fused in production as a temperature-calibrated Weighted Cross-Architecture Ensemble (`0.70 ResNet-34D v2 + 0.30 ResNet-18 CSRA`, reaching **0.8762 Reliable 9-class AUROC**, **0.8845 CheXpert-5 Mean AUROC**, **0.8174 10-class Macro AUROC**, and **80.69%** strictly out-of-sample accuracy on frozen `N = 202`). Strict architectural separation hides Vulkan SDK headers behind PIMPL abstractions in [`include/helper/vulkan_ml.h`](include/helper/vulkan_ml.h), linking `Vulkan::Vulkan` and `shaderc` as `PRIVATE` dependencies inside `vulkanml_core.dll` (or `libvulkanml_core` on Linux), while [`Resource_Path`](include/helper/resource_path.h) anchors working directories and relative `data/` / `output/` / `logs/` paths to the CheXpert repository root even when binaries run from `build/bin/` or `build_release/bin/`.
+To preserve anatomical context without attenuating extrapulmonary diagnostic cues (such as *Cardiomegaly*, *Enlarged Cardiomediastinum*, and *Support Devices*), the framework pairs a **Stage 1 Residual Encoder U-Net (`NN_UNet_Layer`)** lung segmenter with a **Stage 2 Two-Channel `[Image, Mask]` ImageNet-pretrained Multi-Scale ResNet-34D (`Multi_Scale_ResNet34D_Layer`)** classifier equipped with a **Multi-Scale CSRA (`Csra_Head_Layer`)** head. With 4-view TTA, scalar temperature scaling (`T = 0.6278`), and label hierarchy (`α = 0.90`), the single **ResNet-34D v2** checkpoint attains **0.8641 Reliable 9-class AUROC**, **0.8729 CheXpert-5 Mean AUROC**, **0.8025 10-class Macro AUROC**, and **81.19%** out-of-sample binary accuracy on frozen `N = 202`. Architecture boundaries isolate Vulkan SDK headers behind PIMPL abstractions in [`include/helper/vulkan_ml.h`](include/helper/vulkan_ml.h), linking `Vulkan::Vulkan` and `shaderc` as `PRIVATE` dependencies inside `vulkanml_core.dll` (or `libvulkanml_core` on Linux), while [`Resource_Path`](include/helper/resource_path.h) anchors working directories and relative `data/` / `output/` / `logs/` paths to the CheXpert repository root even when binaries run from `build/bin/` or `build_release/bin/`.
 
 ---
 
@@ -24,7 +24,7 @@ To achieve anatomical grounding without discarding extrapulmonary diagnostic cue
 ┌──────────────────────────────────────────────────────────────────────────┐
 │                 CHEXPERT APPLICATION (`apps/chexpert/`)                  │
 │   train_chexpert.exe · CLI Parser & Interactive Console Menu ([1]-[8])   │
-│   U-Net · 80x80 Mask Cache · Async 2-Ch CSRA + EMA · Cross-Arch Ensemble │
+│   U-Net · 80x80 Mask Cache · Async 2-Ch CSRA + EMA · 4-View TTA + Temp    │
 │   Pretrained ResNet-34D v1/v2 Trainer: `apps/train_chexpert_resnet34d.cpp`│
 ├──────────────────────────────────────────────────────────────────────────┤
 │            MEDICAL VISION EXTENSION (`chexlocalize_ext` / LIB)           │
@@ -68,7 +68,7 @@ To achieve anatomical grounding without discarding extrapulmonary diagnostic cue
 | **Streaming, Async Prefetch & Joint Augmentation** | Fixed-record streaming datasets [`CheXpert_Dataset`](include/chexlocalize/chexpert_dataset.h) (`CHX1` + `CXP2` `.idx`), [`Chest_Seg_Dataset`](include/chexlocalize/chest_seg_dataset.h) (`LUNG`), `CheXpert_Mask_Cache` (`CXMK` 80x80 `uint8` lung masks), double-buffered [`Async_Data_Pipeline`](include/engine/async_data_pipeline.h) (`CheXpert_Async_Pipeline`), synchronized `[Image, Mask]` affine/photometric augmentation, and Channel-0 Cutout (`--cutout-prob`). |
 | **Imbalance, Uncertainty & v2 Training** | [`Asl_Cost`](include/cost_function/asl_cost.h) (configurable `γ+, γ-, m` + `--label-smoothing`) with GPU sentinel ignore masking (`y < 0`) and deferred loss readback, `U_IGNORE_SELECTIVE`, `--self-train-uncertain`, `--train-label-hierarchy`, **Discriminative Learning Rates** (`Adam_Optimizer` per-parameter `lr_scales` via per-scale `DynamicParams` SSBOs), dynamic FP16 `Loss_Scaler (1024→4096)`, Freeze→Unfreeze, SWA / Model Soup, and GPU [`Model_Ema`](include/optimizer/model_ema.h) (`d_max = 0.992`). |
 | **Explainable Localization** | [`Gradcam_Engine`](include/chexlocalize/gradcam_engine.h) (`EDGE_PRESERVING_HI_RES_CAM` with Multi-Scale HiResCAM Fusion `0.65·S2 + 0.35·S3` / `0.55·S3 + 0.45·S4`, 320x320 Channel-0 Input-Gradient modulation + SmoothGrad `N=4, σ=0.05` + 5-tap `[1,2,2,2,1]/8` checkerboard suppression, `β = 0.85`, automatic Stage 1 `E_1` fallback, and class-aware anatomical masking `{0,1}` mediastinum / `{2..8}` lung / `{9}` body widened to `[3%, 97%]` / `±0.22·lung_w`), [`Quaternion_Blender`](include/chexlocalize/quaternion_blender.h) (pure quaternion $S^2$ palette, Shoemake SLERP, display-only noise-gated gamma `ε_bg = 0.12, γ = 0.75`, and `Prob (Thr)` / `All Negative` dashboards). |
-| **Calibration, Ensemble & Validation** | Patient-disjoint internal validation (`val_internal`, $N = 4{,}000$, `MIN_RELIABLE_VAL_POSITIVES = 5`), **4-View TTA (`--tta-views 4`)**, **Weighted Cross-Architecture Ensemble (`--ensemble-weights`, `--ensemble-ratios`)** with automatic `.nnck` architecture dispatch, **Per-Model Temperature Scaling (`--calibrate-temp`, `T = [0.6278, 0.4808]`)**, **Label Hierarchy (`--hierarchy-alpha 0.90`)**, per-class $F_{0.5}$ threshold optimization (`τ ∈ [0.10, 0.90]`), [`Evaluator`](include/chexlocalize/evaluator.h), and [`Rle_Decoder`](include/chexlocalize/rle_decoder.h). |
+| **Calibration & Validation** | Patient-disjoint internal validation (`val_internal`, $N = 4{,}000$, `MIN_RELIABLE_VAL_POSITIVES = 5`), **4-View TTA (`--tta-views 4`)**, **Temperature Scaling (`--calibrate-temp`, `T = 0.6278`)**, **Label Hierarchy (`--hierarchy-alpha 0.90`)**, per-class $F_{0.5}$ threshold optimization (`τ ∈ [0.10, 0.90]`), optional multi-checkpoint Logit-Averaging Ensemble (`--ensemble-weights`, `--ensemble-ratios`), [`Evaluator`](include/chexlocalize/evaluator.h), and [`Rle_Decoder`](include/chexlocalize/rle_decoder.h). |
 | **Core ML Components** | **22 concrete neural layers**, **7 cost functions** (`Bce_Cost`, `Cce_Cost`, `Huber_Cost`, `Fused_Cross_Entropy`, `Asl_Cost`, `Dice_Cost`, `Dice_BCE_Cost`), **`Adam_Optimizer`** (AdamW + per-parameter `lr_scales` + GPU `sumOfSquares` grad norm clip), **`Model_Ema`**, **2 LR schedulers** (`Cosine_Annealing`, `Reduce_On_Plateau`), and **8 `ops::*` domains**. |
 | **GPU Compute Backend** | Vulkan 1.3 Compute over **100 GLSL `.comp`** / **160 `.spv`** kernels (including `ema_update.comp` and `sum_squares_partial.comp`), JIT elementwise GLSL fusion, `VK_KHR_cooperative_matrix` 16x16x16 FP16, `VkPipelineCache`, `Vulkan_Sub_Allocator` chunk reclamation, and `VkQueryPool` hardware timestamps; runs on Windows iGPUs (Radeon 860M) and Linux cloud GPUs (Modal NVIDIA L40S). |
 | **Developer Experience** | Project-root CWD anchoring via [`Resource_Path`](include/helper/resource_path.h), structured [`Logger`](include/helper/logger.h), separated core/app [`cli::parseAndInit`](include/helper/cli.h), and **9 isolated CTest suites**. |
@@ -85,10 +85,10 @@ All operating thresholds and temperature scales are tuned strictly on patient-di
 | `ResNet-18 CSRA Ens` (Ep 14+21) | — | `0.7769` | `0.7507` | `0.8125` | `76.04%` | — | — |
 | `ResNet-34D v1` (Raw 2v TTA) | `0.8059` | `0.8453` | `0.7707` | `0.8769` | `80.00%` | `0.5237` | `0.4412` |
 | `ResNet-34D v1 + Calib` (4v, `T=0.4837`) | `0.8042` | `0.8640` | `0.7875` | `0.8792` | `80.64%` | `0.5683` | `0.4646` |
-| `ResNet-34D v2 + Calib` (4v, `T=0.6278`) | `0.8293` | `0.8641` | `0.8025` | `0.8729` | `81.19%` | `0.5842` | `0.4745` |
-| **`Ens2 (0.70 v2 + 0.30 R18) + Calib`** | **`0.8233`** | **`0.8762`** | **`0.8174`** | **`0.8845`** | **`80.69%`** | **`0.5575`** | **`0.4483`** |
+| **`Single ResNet-34D v2 + Calib` (4v, `T=0.6278`)** | **`0.8293`** | **`0.8641`** | **`0.8025`** | **`0.8729`** | **`81.19%`** | **`0.5842`** | **`0.4745`** |
 
-> Production `Ens2` per-class highlights on `N = 202`: *Support Devices* `0.9440` (+0.2572 vs R18), *Edema* `0.9363`, *Pleural Effusion* `0.9247`, *Airspace Opacity* `0.9130`, *Consolidation* `0.9097`, *Pneumothorax* `0.8396` (+0.1348 vs R18).
+> Evaluated **Single ResNet-34D v2** per-class AUROC on `N = 202`: *Support Devices* `0.9439`, *Edema* `0.9326`, *Pleural Effusion* `0.9270`, *Airspace Opacity* `0.9130`, *Consolidation* `0.8972`, *Pneumothorax* `0.8161`.
+> Hardware throughput (FP16 CoopMat, `0` skips): NVIDIA L40S (`bs=32×4`) sustains `~340–400 samples/s` (`~8.0–9.2 min/epoch`), whereas AMD Radeon 860M iGPU (`bs=16×8`, 5-min benchmark) sustains `17.55–17.80 samples/s` (`~0.40 TFLOPS` est., `~2.98 h/epoch`, `5.98 GB` GPU memory; `~1.2 s/scan` local 4-view TTA + HiResCAM inference).
 
 ---
 
@@ -146,7 +146,7 @@ python pack_chest_segmentation.py
 ./build_release/bin/train_chexpert.exe --cache-masks --train-bin data/chexpert_train_320x320.bin --unet-weights output/unet/unet_best.nnck --mask-cache data/chexpert_masks_80x80.bin
 ```
 
-### 3. Stage 2 — Two-Channel CSRA Training, Cloud ResNet-34D & Production `Ens2` Inference
+### 3. Stage 2 — Two-Channel CSRA Training, Cloud ResNet-34D & Production Inference
 
 ```bash
 # Train 2-channel [Image, Mask] Multi-Scale ResNet-18 + CSRA locally on iGPU
@@ -156,11 +156,11 @@ python pack_chest_segmentation.py
 cmake --build build_release --target train_chexpert_resnet34d -j 2
 python -m modal run scripts/modal_chexpert.py --action test
 
-# Evaluate production Cross-Arch Ens2 (0.70 ResNet-34D v2 + 0.30 ResNet-18) with 4-view TTA + OOS thresholds
-./build_release/bin/train_chexpert.exe --optimize-thresholds --ensemble-weights "output/chexpert_resnet34d_v2/chexpert_resnet34d_best.nnck,output/chexpert/chexpert_csra_best.nnck" --ensemble-ratios "0.70,0.30" --val-bin data/chexpert_val_320x320.bin --thresholds output/chexpert_resnet34d_v2/nhom1_ens_v2_r18_val/chexpert_thresholds.json --tta --tta-views 4 --max-val-samples 0
+# Evaluate final Single ResNet-34D v2 with 4-view TTA + strictly OOS val_internal thresholds
+./build_release/bin/train_chexpert.exe --optimize-thresholds --resume output/chexpert_resnet34d_v2/chexpert_resnet34d_best.nnck --val-bin data/chexpert_val_320x320.bin --thresholds output/chexpert_resnet34d_v2/single_v2_val/chexpert_thresholds.json --tta --tta-views 4 --max-val-samples 0
 
-# Run production Ens2 XAI inference (Logit-Averaging + Multi-Scale HiResCAM + Quaternion SLERP dashboard)
-./build_release/bin/train_chexpert.exe --infer path/to/xray.jpg --ensemble-weights "output/chexpert_resnet34d_v2/chexpert_resnet34d_best.nnck,output/chexpert/chexpert_csra_best.nnck" --ensemble-ratios "0.70,0.30" --tta --tta-views 4 --thresholds output/chexpert_resnet34d_v2/nhom1_ens_v2_r18_val/chexpert_thresholds.json
+# Run production Single ResNet-34D v2 XAI inference (4-view TTA + Multi-Scale HiResCAM + Quaternion SLERP dashboard)
+./build_release/bin/train_chexpert.exe --infer path/to/xray.jpg --resume output/chexpert_resnet34d_v2/chexpert_resnet34d_best.nnck --tta --tta-views 4 --thresholds output/chexpert_resnet34d_v2/single_v2_val/chexpert_thresholds.json
 ```
 
 > Pass `--help` (`./build_release/bin/train_chexpert.exe --help`) for the full CLI reference (`--ensemble-weights`, `--ensemble-ratios`, `--tta-views`, `--calibrate-temp`, `--temperature`, `--hierarchy-alpha`, `--uncertainty`, `--ema-decay`, `--freeze-backbone`).
@@ -247,11 +247,9 @@ python scripts/verify_repo.py --run-ctest
 ├── scripts/                          # CheXpert packer, val_internal slicer, Modal L40S runner, shader auditor & verify_repo gates
 ├── cmake/                            # CMake package config & incremental shader compilation helpers
 ├── data/                             # Packed binaries (.bin/.idx), mask caches, val_internal, Chest-Seg & QaTa-COV19
-├── output/                           # R18/R34D checkpoints, calibrated thresholds (nhom1_ens_v2_r18_val/) & 30-case XAI suite
-├── logs/                             # Structured runtime logs (anchored at project root)
-├── CheXpert_IntroAI_Paper.docx       # Canonical research paper
-├── CheXpert_VulkanML_Presentation.pptx # Canonical 33-slide presentation deck
-├── logs/                             # Structured runtime logs (anchored at project root)
+├── output/                           # R18/R34D checkpoints, calibrated thresholds (single_v2_val/) & 30-case XAI suite
+├── CheXpert_IntroAI_Paper.docx       # Technical report and evaluation paper
+├── CheXpert_VulkanML_Presentation.pptx # Presentation deck
 ├── CMakeLists.txt                    # Build configuration, compile_shaders, CTest & SDK install rules
 └── ARCHITECTURE.md                   # Detailed architecture specification (Vietnamese)
 ```

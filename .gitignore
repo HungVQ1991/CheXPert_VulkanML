@@ -1,7 +1,7 @@
 # ====================================================================
-# VulkanML - Git Ignore Configuration
-# Chỉ giữ lại thư viện core (include/, src/, compute_shader/)
-# Bỏ qua các file bên ngoài (builds, applications, datasets, temp, IDE)
+# CheXpert (VulkanML) - Git Ignore Configuration
+# Keep core library, chexlocalize extension, CheXpert apps, CMake helpers, and scripts
+# Ignore build artifacts, datasets, model weights, logs, scratch scripts, and office docs
 # ====================================================================
 
 # --------------------------------------------------------------------
@@ -44,11 +44,13 @@ archive/
 *.pt
 *.pth
 *.onnx
+*.safetensors
 
 # --------------------------------------------------------------------
 # 3. Logs, Backups & Temporary Scratch Files
 # --------------------------------------------------------------------
 logs/
+reports/
 backup/
 *.log
 *.bak
@@ -67,13 +69,6 @@ compute_shader/spv/*.spv
 # --------------------------------------------------------------------
 # 4. External Applications & Non-Core Domains
 # --------------------------------------------------------------------
-# CheXpert / Chest Localization Application
-include/chexlocalize/
-src/chexlocalize/
-apps/chexpert/
-chexpert_thresholds.json
-pack_chest_segmentation.py
-
 # Environment & MuJoCo
 include/environment/
 mujoco/
@@ -84,19 +79,18 @@ token.cpp
 build_syllable_tokenizer.cpp
 
 # --------------------------------------------------------------------
-# 5. Standalone & Application Files
+# 5. Standalone & Scratch Files
 # --------------------------------------------------------------------
-apps/*.cpp
-!apps/example.cpp
 reload_model.cpp
 convert.cpp
 include/c_api.cpp
 
-# Python scripts & caches
+# Python caches & one-off scratch scripts
 __pycache__/
-*.py
 *.py[cod]
 .pytest_cache/
+new.py
+scripts/modal_probe_vulkan.py
 
 # --------------------------------------------------------------------
 # 6. IDE, Editors, OS & User Configuration
