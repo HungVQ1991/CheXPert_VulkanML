@@ -1,1 +1,0 @@
- "C:/VulkanSDK/1.4.341.1/Lib/vulkan-1.lib" C:/VulkanSDK/1.4.341.1/Lib/shaderc_shared.lib -lstdc++exp -lkernel32 -luser32 -lgdi32 -lwinspool -lshell32 -lole32 -loleaut32 -luuid -lcomdlg32 -ladvapi32 

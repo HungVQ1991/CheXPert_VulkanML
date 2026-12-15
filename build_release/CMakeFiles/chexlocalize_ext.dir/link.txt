@@ -1,2 +1,0 @@
-C:\msys64\ucrt64\bin\ar.exe qc libchexlocalize_ext.a CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/chexpert_classifier.cpp.obj CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/chexpert_dataset.cpp.obj CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/evaluator.cpp.obj CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/gradcam_engine.cpp.obj CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/quaternion_blender.cpp.obj CMakeFiles/chexlocalize_ext.dir/src/chexlocalize/rle_decoder.cpp.obj
-C:\msys64\ucrt64\bin\ranlib.exe libchexlocalize_ext.a
