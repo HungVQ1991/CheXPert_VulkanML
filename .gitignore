@@ -13,6 +13,7 @@ obj/
 out/
 output/
 temp/
+Group 1/
 *.exe
 *.dll
 *.so

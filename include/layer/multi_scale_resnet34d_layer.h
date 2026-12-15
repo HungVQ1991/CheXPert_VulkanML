@@ -120,6 +120,7 @@ public:
     void loadCheckpoint(std::ifstream &_input_file_stream) override;
 
     std::vector<std::pair<Tensor *, Tensor *>> getParametersAndGradients() override;
+    std::vector<std::pair<const Tensor *, uint32_t>> getParameterStageGroups();
     std::vector<const Tensor *> getNoDecayParameters() const override;
     std::vector<Tensor *> getStateTensors() override;
 

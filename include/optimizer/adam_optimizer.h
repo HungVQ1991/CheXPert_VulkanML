@@ -71,6 +71,8 @@ private:
     std::vector<uint8_t> loaded_no_decay_flags;
     std::unordered_set<const Tensor *> no_decay_parameters;
     std::unordered_map<const Tensor *, std::weak_ptr<bool>> no_decay_tokens;
+    std::unordered_map<const Tensor *, float> param_lr_scales;
+    std::unordered_map<const Tensor *, std::weak_ptr<bool>> param_lr_scale_tokens;
     struct Backend_State;
     std::unique_ptr<Backend_State> backend_state;
     bool pending_gpu_overflow = false;
@@ -242,4 +244,54 @@ public:
         }
     }
     const std::unordered_set<const Tensor *> &getNoDecayParameters() const noexcept { return no_decay_parameters; }
+    void setParameterLrScales(std::unordered_map<const Tensor *, float> _lr_scales)
+    {
+        for (const auto &[p, s] : _lr_scales)
+        {
+            if (p && (!std::isfinite(s) || s < 0.0f))
+            {
+                throw std::invalid_argument("Adam_Optimizer::setParameterLrScales: scale must be finite and >= 0");
+            }
+        }
+        param_lr_scales = std::move(_lr_scales);
+        param_lr_scale_tokens.clear();
+        for (auto it = param_lr_scales.begin(); it != param_lr_scales.end();)
+        {
+            if (!it->first)
+            {
+                it = param_lr_scales.erase(it);
+                continue;
+            }
+            if (it->second == 0.0f)
+            {
+                it->second = 0.0f;
+            }
+            param_lr_scale_tokens[it->first] = it->first->getLifetimeToken();
+            ++it;
+        }
+        ++config_generation;
+    }
+    void addParameterLrScale(const Tensor *_param, float _scale)
+    {
+        if (!std::isfinite(_scale) || _scale < 0.0f)
+        {
+            throw std::invalid_argument("Adam_Optimizer::addParameterLrScale: scale must be finite and >= 0");
+        }
+        if (_param)
+        {
+            param_lr_scales[_param] = (_scale == 0.0f) ? 0.0f : _scale;
+            param_lr_scale_tokens[_param] = _param->getLifetimeToken();
+            ++config_generation;
+        }
+    }
+    void clearParameterLrScales() noexcept
+    {
+        if (!param_lr_scales.empty() || !param_lr_scale_tokens.empty())
+        {
+            param_lr_scales.clear();
+            param_lr_scale_tokens.clear();
+            ++config_generation;
+        }
+    }
+    const std::unordered_map<const Tensor *, float> &getParameterLrScales() const noexcept { return param_lr_scales; }
 };

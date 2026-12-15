@@ -658,6 +658,12 @@
     "output_count": 1,
     "supports_cooperative_matrix": false
   },
+  "CONV2D_COL2IM_FP16": {
+    "op_class": "STANDALONE",
+    "input_count": 1,
+    "output_count": 1,
+    "supports_cooperative_matrix": false
+  },
   "CONV2D_BIAS_GRADIENT": {
     "op_class": "STANDALONE",
     "input_count": 1,

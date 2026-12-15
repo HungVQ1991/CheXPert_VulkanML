@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -21,6 +22,47 @@ namespace ops::vision
 using ops::internal::ensureTensorTarget;
 using ops::internal::pushGpuFill;
 using ops::internal::validatePushConstants;
+
+namespace
+{
+
+uint64_t getMaxIm2ColScratchBytes()
+{
+    static const uint64_t cached_bytes = []() {
+        uint64_t mb = 128ULL;
+        if (const char *env = std::getenv("VULKANML_MAX_IM2COL_MB"))
+        {
+            char *endp = nullptr;
+            const unsigned long long parsed = std::strtoull(env, &endp, 10);
+            if (endp != env && parsed > 0ULL)
+            {
+                mb = std::clamp<uint64_t>(static_cast<uint64_t>(parsed), 16ULL, 4096ULL);
+            }
+        }
+        return mb * 1024ULL * 1024ULL;
+    }();
+    return cached_bytes;
+}
+
+uint32_t getSplitKTargetWorkgroups()
+{
+    static const uint32_t cached_wgs = []() {
+        uint32_t wgs = 64u;
+        if (const char *env = std::getenv("VULKANML_SPLITK_TARGET_WGS"))
+        {
+            char *endp = nullptr;
+            const unsigned long parsed = std::strtoul(env, &endp, 10);
+            if (endp != env && parsed > 0UL)
+            {
+                wgs = std::clamp<uint32_t>(static_cast<uint32_t>(parsed), 16u, 512u);
+            }
+        }
+        return wgs;
+    }();
+    return cached_wgs;
+}
+
+}
 
 static void writeCpuOutput(Cpu_Tensor_Impl &out_cpu, const Shape &out_shape, Data_Type dtype, std::vector<float> values)
 {
@@ -261,10 +303,10 @@ void conv2d(const Tensor &input, const Tensor &weights, const Tensor &biases, Te
         } constants{batch_size, input_height, input_width, input_channels, out_h, out_w, output_channels, kernel_size, stride, padding};
         validatePushConstants<Conv2d_Constants>();
 
-        constexpr uint64_t MAX_IM2COL_SCRATCH_BYTES = 128 * 1024 * 1024;
+        const uint64_t max_im2col_bytes = getMaxIm2ColScratchBytes();
         uint64_t scratch_bytes = M_u64 * K_u64 * sizeof(uint16_t);
 
-        if (is_fp16 && Execution_Engine::getInstance().isCooperativeMatrixEnabled() && scratch_bytes <= MAX_IM2COL_SCRATCH_BYTES)
+        if (is_fp16 && Execution_Engine::getInstance().isCooperativeMatrixEnabled() && scratch_bytes <= max_im2col_bytes)
         {
             const uint64_t total_im2col_items = ((input_channels & 7u) == 0u) ? ((M_u64 * K_u64) >> 3ULL) : (M_u64 * K_u64);
             auto [im2col_wg_x, im2col_wg_y] = Execution_Engine::getInstance().getContext().compute2DWorkgroupGrid((total_im2col_items + 255ULL) / 256ULL);
@@ -530,11 +572,72 @@ void conv2dBackwardInput(const Tensor &output_gradient, const Tensor &weights, T
             {
                 throw std::overflow_error("ops::vision::conv2dBackwardInput: Input element count exceeds uint32_t");
             }
-            auto [wg_x, wg_y] = Execution_Engine::getInstance().getContext().compute2DWorkgroupGrid((total_in_u64 + 255ULL) / 256ULL);
-            effective_self->pushToGraph(Compute_Pipeline::CONV2D_BACKWARD_PASS_INPUT_GRADIENT_FP16,
-                                        {buf_grad, buf_w, in_grad_gpu.getStorageBuffer()},
-                                        constants,
-                                        wg_x, wg_y, 1);
+            const uint64_t M_u64 = static_cast<uint64_t>(batch_size) * output_height * output_width;
+            const uint64_t K_u64 = static_cast<uint64_t>(kernel_size) * kernel_size * input_channels;
+            const uint64_t dcol_bytes = M_u64 * K_u64 * sizeof(uint16_t);
+            const uint64_t max_im2col_bytes = getMaxIm2ColScratchBytes();
+
+            bool dispatched_coop = false;
+            if (Execution_Engine::getInstance().isCooperativeMatrixEnabled() &&
+                M_u64 <= std::numeric_limits<uint32_t>::max() &&
+                K_u64 <= std::numeric_limits<uint32_t>::max() &&
+                K_u64 >= 16ULL &&
+                output_channels >= 16u)
+            {
+                const uint32_t M = static_cast<uint32_t>(M_u64);
+                const uint32_t K = static_cast<uint32_t>(K_u64);
+                const uint32_t wg_x = (K + 63u) / 64u;
+                const uint32_t wg_y = (M + 63u) / 64u;
+
+                struct Linear_Bwd_In_Constants
+                {
+                    uint32_t batch_size;
+                    uint32_t in_dim;
+                    uint32_t out_dim;
+                } lin_constants{M, K, output_channels};
+                validatePushConstants<Linear_Bwd_In_Constants>();
+
+                if (kernel_size == 1u && stride == 1u && padding == 0u &&
+                    input_height == output_height && input_width == output_width &&
+                    wg_x <= max_wg[0] && wg_y <= max_wg[1])
+                {
+                    effective_self->pushToGraph(Compute_Pipeline::LINEAR_BACKWARD_INPUT_COOPMAT_FP16,
+                                                {buf_grad, buf_w, in_grad_gpu.getStorageBuffer()},
+                                                lin_constants,
+                                                wg_x, wg_y, 1);
+                    dispatched_coop = true;
+                }
+                else if (dcol_bytes <= max_im2col_bytes && wg_x <= max_wg[0] && wg_y <= max_wg[1])
+                {
+                    auto dcol_buf = Execution_Engine::getInstance().acquireReusableScratchBuffer(
+                        Execution_Engine::SCRATCH_CONV2D_BWD_DCOL,
+                        static_cast<size_t>(dcol_bytes),
+                        Data_Type::FLOAT16,
+                        static_cast<size_t>(M_u64 * K_u64));
+
+                    effective_self->pushToGraph(Compute_Pipeline::LINEAR_BACKWARD_INPUT_COOPMAT_FP16,
+                                                {buf_grad, buf_w, dcol_buf},
+                                                lin_constants,
+                                                wg_x, wg_y, 1);
+
+                    const uint64_t total_col2im_items = ((input_channels & 7u) == 0u) ? (total_in_u64 >> 3ULL) : total_in_u64;
+                    auto [col2im_wg_x, col2im_wg_y] = Execution_Engine::getInstance().getContext().compute2DWorkgroupGrid((total_col2im_items + 255ULL) / 256ULL);
+                    effective_self->pushToGraph(Compute_Pipeline::CONV2D_COL2IM_FP16,
+                                                {dcol_buf, in_grad_gpu.getStorageBuffer()},
+                                                constants,
+                                                col2im_wg_x, col2im_wg_y, 1);
+                    dispatched_coop = true;
+                }
+            }
+
+            if (!dispatched_coop)
+            {
+                auto [wg_x, wg_y] = Execution_Engine::getInstance().getContext().compute2DWorkgroupGrid((total_in_u64 + 255ULL) / 256ULL);
+                effective_self->pushToGraph(Compute_Pipeline::CONV2D_BACKWARD_PASS_INPUT_GRADIENT_FP16,
+                                            {buf_grad, buf_w, in_grad_gpu.getStorageBuffer()},
+                                            constants,
+                                            wg_x, wg_y, 1);
+            }
         }
         else
         {
@@ -776,9 +879,9 @@ void conv2dBackwardWeight(const Tensor &input, const Tensor &output_gradient,
         } constants{batch_size, input_height, input_width, input_channels, output_height, output_width, output_channels, kernel_size, stride, padding};
         validatePushConstants<Conv2d_Constants>();
 
-        constexpr uint64_t MAX_IM2COL_SCRATCH_BYTES = 128 * 1024 * 1024;
+        const uint64_t max_im2col_bytes = getMaxIm2ColScratchBytes();
         uint64_t scratch_bytes = K_u64 * M_u64 * (is_fp16 ? sizeof(uint16_t) : sizeof(float));
-        if (scratch_bytes > MAX_IM2COL_SCRATCH_BYTES)
+        if (scratch_bytes > max_im2col_bytes)
         {
             uint64_t wg_oc = (static_cast<uint64_t>(output_channels) + 15ULL) / 16ULL;
             uint64_t wg_ic = (static_cast<uint64_t>(input_channels) + 15ULL) / 16ULL;
@@ -848,27 +951,29 @@ void conv2dBackwardWeight(const Tensor &input, const Tensor &output_gradient,
 
             const uint32_t total_tiles = wg_x * wg_y;
             const uint32_t total_k_blocks = (M + 31u) / 32u;
-            constexpr uint32_t TARGET_TOTAL_WGS = 64u;
-            constexpr uint32_t MAX_SPLIT_K = 64u;
+            const uint32_t target_total_wgs = getSplitKTargetWorkgroups();
+            const uint32_t max_split_k = (target_total_wgs >= 128u) ? 128u : 64u;
             constexpr uint32_t MIN_K_BLOCKS_PER_SPLIT = 8u;
-            constexpr uint64_t MAX_SPLITK_PARTIAL_BYTES = 32ULL * 1024ULL * 1024ULL;
+            const uint64_t max_splitk_partial_bytes = (target_total_wgs >= 128u)
+                ? (128ULL * 1024ULL * 1024ULL)
+                : (32ULL * 1024ULL * 1024ULL);
             const uint64_t total_reduce_elems = w_total_u64 + static_cast<uint64_t>(output_channels);
             const uint64_t red_wg_x_u64 = (total_reduce_elems + 127ULL) / 128ULL;
 
             uint32_t split_k = 1u;
             if (!Execution_Engine::getInstance().isFusedGemmAdamEnabled() &&
                 total_tiles > 0u &&
-                total_tiles < TARGET_TOTAL_WGS &&
+                total_tiles < target_total_wgs &&
                 total_k_blocks >= 2u * MIN_K_BLOCKS_PER_SPLIT &&
                 red_wg_x_u64 <= max_wg[0])
             {
-                const uint32_t desired_sk = (TARGET_TOTAL_WGS + total_tiles - 1u) / total_tiles;
+                const uint32_t desired_sk = (target_total_wgs + total_tiles - 1u) / total_tiles;
                 const uint32_t max_sk_work = total_k_blocks / MIN_K_BLOCKS_PER_SPLIT;
                 const uint64_t bytes_per_split = total_reduce_elems * sizeof(float);
-                const uint32_t max_sk_mem = (bytes_per_split > 0ULL && bytes_per_split <= MAX_SPLITK_PARTIAL_BYTES)
-                    ? static_cast<uint32_t>(std::min<uint64_t>(MAX_SPLIT_K, MAX_SPLITK_PARTIAL_BYTES / bytes_per_split))
+                const uint32_t max_sk_mem = (bytes_per_split > 0ULL && bytes_per_split <= max_splitk_partial_bytes)
+                    ? static_cast<uint32_t>(std::min<uint64_t>(max_split_k, max_splitk_partial_bytes / bytes_per_split))
                     : 1u;
-                split_k = std::min({desired_sk, max_sk_work, max_sk_mem, MAX_SPLIT_K, max_wg[2]});
+                split_k = std::min({desired_sk, max_sk_work, max_sk_mem, max_split_k, max_wg[2]});
                 if (split_k < 2u)
                 {
                     split_k = 1u;

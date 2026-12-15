@@ -94,6 +94,7 @@ compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/con
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_backward_pass_input_gradient.comp
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_backward_pass_weight_bias_gradient.comp
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_bias_gradient.comp
+compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_col2im_fp16.comp
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_forward_pass.comp
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_im2col_fp16.comp
 compile_shaders.stamp: D:/Not\ Python\ Projects/CheXpert/compute_shader/comp/conv2d_im2col_transposed.comp

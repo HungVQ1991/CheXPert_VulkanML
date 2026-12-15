@@ -111,6 +111,12 @@ void Vulkan_Context::initializeTimelineSemaphore()
 
 void Vulkan_Context::initializeInstance()
 {
+#if defined(VK_API_VERSION_1_4)
+    constexpr uint32_t REQUESTED_API_VERSION = VK_API_VERSION_1_4;
+#else
+    constexpr uint32_t REQUESTED_API_VERSION = VK_API_VERSION_1_3;
+#endif
+
     VkApplicationInfo application_information{
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pNext = nullptr,
@@ -118,7 +124,7 @@ void Vulkan_Context::initializeInstance()
         .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
         .pEngineName = "No_Engine",
         .engineVersion = VK_MAKE_VERSION(1, 0, 0),
-        .apiVersion = VK_API_VERSION_1_4};
+        .apiVersion = REQUESTED_API_VERSION};
 
     const char *validation_layers[] = {"VK_LAYER_KHRONOS_validation"};
     const char *instance_extensions[] = {VK_EXT_DEBUG_UTILS_EXTENSION_NAME};

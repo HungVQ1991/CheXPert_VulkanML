@@ -1,6 +1,7 @@
 #include "optimizer/adam_optimizer.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +23,11 @@
 struct Adam_Optimizer::Backend_State
 {
     std::array<std::shared_ptr<gpu::vector>, MAX_FRAMES_IN_FLIGHT> dynamic_params_buffers{};
+    std::array<std::unordered_map<uint32_t, std::shared_ptr<gpu::vector>>, MAX_FRAMES_IN_FLIGHT> scaled_dynamic_params_buffers{};
     std::array<bool, MAX_FRAMES_IN_FLIGHT> frame_overflow_pending_check{false, false};
+    float last_inv_bc1 = 1.0f;
+    float last_inv_sqrt_bc2 = 1.0f;
+    float last_inv_scale = 1.0f;
 };
 
 Adam_Optimizer::Parameter_State::Parameter_State(const Shape &_shape, Execution_Target _execution_target)
@@ -162,9 +167,22 @@ void Adam_Optimizer::latchCompletedGpuOverflows() noexcept
         VkDevice device = ctx.getDevice();
         for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; ++f)
         {
-            if (!backend_state->frame_overflow_pending_check[f] ||
-                !backend_state->dynamic_params_buffers[f] ||
-                !backend_state->dynamic_params_buffers[f]->isHostMapped())
+            if (!backend_state->frame_overflow_pending_check[f])
+            {
+                continue;
+            }
+            const bool has_default = backend_state->dynamic_params_buffers[f] && backend_state->dynamic_params_buffers[f]->isHostMapped();
+            bool has_scaled = false;
+            for (const auto &[bits, buf] : backend_state->scaled_dynamic_params_buffers[f])
+            {
+                (void)bits;
+                if (buf && buf->isHostMapped())
+                {
+                    has_scaled = true;
+                    break;
+                }
+            }
+            if (!has_default && !has_scaled)
             {
                 continue;
             }
@@ -181,13 +199,25 @@ void Adam_Optimizer::latchCompletedGpuOverflows() noexcept
             {
                 continue;
             }
-            Graph_Executor::Adam_Dynamic_Params snapshot{};
-            std::memcpy(&snapshot, backend_state->dynamic_params_buffers[f]->getHostMappedPointer(), sizeof(snapshot));
-            if (snapshot.overflow_detected != 0u)
+            auto checkBuffer = [&](const std::shared_ptr<gpu::vector> &buf) {
+                if (!buf || !buf->isHostMapped())
+                {
+                    return;
+                }
+                Graph_Executor::Adam_Dynamic_Params snapshot{};
+                std::memcpy(&snapshot, buf->getHostMappedPointer(), sizeof(snapshot));
+                if (snapshot.overflow_detected != 0u)
+                {
+                    pending_gpu_overflow = true;
+                    snapshot.overflow_detected = 0u;
+                    buf->writeHostDirect(&snapshot, sizeof(snapshot));
+                }
+            };
+            checkBuffer(backend_state->dynamic_params_buffers[f]);
+            for (const auto &[bits, buf] : backend_state->scaled_dynamic_params_buffers[f])
             {
-                pending_gpu_overflow = true;
-                snapshot.overflow_detected = 0u;
-                backend_state->dynamic_params_buffers[f]->writeHostDirect(&snapshot, sizeof(snapshot));
+                (void)bits;
+                checkBuffer(buf);
             }
             backend_state->frame_overflow_pending_check[f] = false;
         }
@@ -262,8 +292,21 @@ void Adam_Optimizer::stepDynamicParams(float _grad_scale)
             backend_state->dynamic_params_buffers[current_frame] = std::make_shared<gpu::vector>(engine.getContext());
             backend_state->dynamic_params_buffers[current_frame]->allocateHostVisible(256);
         }
+        backend_state->last_inv_bc1 = inv_bc1;
+        backend_state->last_inv_sqrt_bc2 = inv_sqrt_bc2;
+        backend_state->last_inv_scale = inv_scale;
         Graph_Executor::Adam_Dynamic_Params params{learning_rate, inv_bc1, inv_sqrt_bc2, inv_scale, 0u};
         backend_state->dynamic_params_buffers[current_frame]->writeHostDirect(&params, sizeof(params));
+        for (auto &[scale_bits, buf] : backend_state->scaled_dynamic_params_buffers[current_frame])
+        {
+            if (!buf)
+            {
+                continue;
+            }
+            const float s = std::bit_cast<float>(scale_bits);
+            Graph_Executor::Adam_Dynamic_Params scaled_params{learning_rate * s, inv_bc1, inv_sqrt_bc2, inv_scale, 0u};
+            buf->writeHostDirect(&scaled_params, sizeof(scaled_params));
+        }
         backend_state->frame_overflow_pending_check[current_frame] = true;
     }
 }
@@ -296,10 +339,11 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
     }
 
     std::shared_ptr<gpu::vector> active_dyn_buf = nullptr;
+    uint32_t current_frame = 0;
     if (has_gpu_param)
     {
         stepDynamicParams(_grad_scale);
-        uint32_t current_frame = Execution_Engine::getInstance().getContext().getCurrentFrame();
+        current_frame = Execution_Engine::getInstance().getContext().getCurrentFrame();
         if (backend_state && current_frame < MAX_FRAMES_IN_FLIGHT)
         {
             active_dyn_buf = backend_state->dynamic_params_buffers[current_frame];
@@ -327,12 +371,65 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
         active_dyn_buf != nullptr &&
         Execution_Engine::getInstance().getContext().isFloat16Enabled();
 
+    auto resolveLrScale = [&](const Tensor *parameter) -> float
+    {
+        if (param_lr_scales.empty())
+        {
+            return 1.0f;
+        }
+        auto it = param_lr_scales.find(parameter);
+        if (it == param_lr_scales.end())
+        {
+            return 1.0f;
+        }
+        auto tok_it = param_lr_scale_tokens.find(parameter);
+        const bool valid = (tok_it == param_lr_scale_tokens.end()) ||
+                           (!tok_it->second.expired() && tok_it->second.lock() == parameter->getLifetimeToken().lock());
+        if (!valid)
+        {
+            param_lr_scales.erase(it);
+            param_lr_scale_tokens.erase(parameter);
+            return 1.0f;
+        }
+        return (it->second == 0.0f) ? 0.0f : it->second;
+    };
+
+    auto getScaledDynBuf = [&](float lr_scale) -> std::shared_ptr<gpu::vector>
+    {
+        if (lr_scale == 1.0f || !has_gpu_param || !backend_state || current_frame >= MAX_FRAMES_IN_FLIGHT)
+        {
+            return active_dyn_buf;
+        }
+        const float canonical = (lr_scale == 0.0f) ? 0.0f : lr_scale;
+        const uint32_t bits = std::bit_cast<uint32_t>(canonical);
+        auto &map_ref = backend_state->scaled_dynamic_params_buffers[current_frame];
+        auto it = map_ref.find(bits);
+        if (it != map_ref.end() && it->second)
+        {
+            return it->second;
+        }
+        auto buf = std::make_shared<gpu::vector>(Execution_Engine::getInstance().getContext());
+        buf->allocateHostVisible(256);
+        Graph_Executor::Adam_Dynamic_Params params{
+            learning_rate * canonical,
+            backend_state->last_inv_bc1,
+            backend_state->last_inv_sqrt_bc2,
+            backend_state->last_inv_scale,
+            0u};
+        buf->writeHostDirect(&params, sizeof(params));
+        map_ref.emplace(bits, buf);
+        backend_state->frame_overflow_pending_check[current_frame] = true;
+        return buf;
+    };
+
     struct Pending_Batch
     {
         std::array<ops::optimizer::Adam_Multi_Item, 4> items{};
         std::array<VkBuffer, 16> handles{};
         size_t count = 0;
         size_t handle_count = 0;
+        float batch_lr = 0.0f;
+        std::shared_ptr<gpu::vector> batch_dyn_buf = nullptr;
 
         bool conflictsWith(VkBuffer a, VkBuffer b, VkBuffer c, VkBuffer d) const noexcept
         {
@@ -347,8 +444,16 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
             return false;
         }
 
-        void push(const ops::optimizer::Adam_Multi_Item &item, VkBuffer a, VkBuffer b, VkBuffer c, VkBuffer d) noexcept
+        void push(const ops::optimizer::Adam_Multi_Item &item,
+                  VkBuffer a, VkBuffer b, VkBuffer c, VkBuffer d,
+                  float eff_lr,
+                  const std::shared_ptr<gpu::vector> &dyn_buf) noexcept
         {
+            if (count == 0)
+            {
+                batch_lr = eff_lr;
+                batch_dyn_buf = dyn_buf;
+            }
             items[count++] = item;
             handles[handle_count++] = a;
             handles[handle_count++] = b;
@@ -374,7 +479,7 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                      *it.gradient,
                                      *it.first_moment,
                                      *it.second_moment,
-                                     learning_rate,
+                                     batch.batch_lr,
                                      beta1,
                                      beta2,
                                      epsilon,
@@ -382,14 +487,14 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                      max_gradient,
                                      inv_scale,
                                      batch_wd,
-                                     active_dyn_buf);
+                                     batch.batch_dyn_buf);
         }
         else
         {
             multi4_batched_params += batch.count;
             ops::optimizer::adamStepMulti4Fp16(batch.items,
                                                batch.count,
-                                               learning_rate,
+                                               batch.batch_lr,
                                                beta1,
                                                beta2,
                                                epsilon,
@@ -397,10 +502,12 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                                max_gradient,
                                                inv_scale,
                                                batch_wd,
-                                               active_dyn_buf);
+                                               batch.batch_dyn_buf);
         }
         batch.count = 0;
         batch.handle_count = 0;
+        batch.batch_lr = 0.0f;
+        batch.batch_dyn_buf.reset();
     };
 
     for (const auto &[parameter, gradient] : _parameter_gradient_pairs)
@@ -515,6 +622,12 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
             }
         }
 
+        const float lr_scale = resolveLrScale(parameter);
+        const float eff_lr = learning_rate * lr_scale;
+        std::shared_ptr<gpu::vector> param_dyn_buf = (parameter->getExecutionTarget() == Execution_Target::VULKAN_GPU)
+            ? getScaledDynBuf(lr_scale)
+            : active_dyn_buf;
+
         bool queued_in_multi4 = false;
         if (use_multi4_fp16 &&
             parameter != gradient &&
@@ -556,7 +669,9 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                     if (hp != VK_NULL_HANDLE && hp != hg && hm != VK_NULL_HANDLE && hv != VK_NULL_HANDLE)
                     {
                         Pending_Batch &target_batch = (eff_weight_decay == 0.0f) ? no_decay_batch : decay_batch;
-                        if (target_batch.count == 4 || target_batch.conflictsWith(hp, hg, hm, hv))
+                        if (target_batch.count == 4 ||
+                            (target_batch.count > 0 && (target_batch.batch_lr != eff_lr || target_batch.batch_dyn_buf != param_dyn_buf)) ||
+                            target_batch.conflictsWith(hp, hg, hm, hv))
                         {
                             flushBatch(target_batch, eff_weight_decay);
                         }
@@ -566,7 +681,8 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                 gradient,
                                 &iterator->second.first_moment_matrix,
                                 &iterator->second.second_moment_matrix},
-                            hp, hg, hm, hv);
+                            hp, hg, hm, hv,
+                            eff_lr, param_dyn_buf);
                         queued_in_multi4 = true;
                     }
                 }
@@ -579,7 +695,7 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                      *gradient,
                                      iterator->second.first_moment_matrix,
                                      iterator->second.second_moment_matrix,
-                                     learning_rate,
+                                     eff_lr,
                                      beta1,
                                      beta2,
                                      epsilon,
@@ -587,7 +703,7 @@ void Adam_Optimizer::step(const std::vector<std::pair<Tensor *, Tensor *>> &_par
                                      max_gradient,
                                      inv_scale,
                                      eff_weight_decay,
-                                     active_dyn_buf);
+                                     param_dyn_buf);
         }
     }
 
@@ -646,11 +762,17 @@ void Adam_Optimizer::reset()
     loaded_state_cursor = 0;
     no_decay_parameters.clear();
     no_decay_tokens.clear();
+    param_lr_scales.clear();
+    param_lr_scale_tokens.clear();
     timestep = 0;
     pending_gpu_overflow = false;
     if (backend_state)
     {
         backend_state->frame_overflow_pending_check.fill(false);
+        for (auto &m : backend_state->scaled_dynamic_params_buffers)
+        {
+            m.clear();
+        }
     }
     ++config_generation;
 }

@@ -105,7 +105,7 @@ void loadConv2dFromOihw(
                     const float w0 = pt_w[((oc * 3 + 0) * pt_kh * pt_kw) + base];
                     const float w1 = pt_w[((oc * 3 + 1) * pt_kh * pt_kw) + base];
                     const float w2 = pt_w[((oc * 3 + 2) * pt_kh * pt_kw) + base];
-                    vk_w[((ky * vk_k + kx) * vk_ic + 0) * vk_oc + oc] = (w0 + w1 + w2) / 3.0f;
+                    vk_w[((ky * vk_k + kx) * vk_ic + 0) * vk_oc + oc] = (w0 + w1 + w2);
                 }
             }
         }
@@ -595,6 +595,40 @@ std::vector<std::pair<Tensor *, Tensor *>> Multi_Scale_ResNet34D_Layer::getParam
                               }
                           });
     return total_params;
+}
+
+std::vector<std::pair<const Tensor *, uint32_t>> Multi_Scale_ResNet34D_Layer::getParameterStageGroups()
+{
+    std::vector<std::pair<const Tensor *, uint32_t>> groups;
+    auto appendGroup = [&groups](ILayer *l, uint32_t group_id) {
+        if (!l)
+        {
+            return;
+        }
+        auto params = l->getParametersAndGradients();
+        for (const auto &[p, g] : params)
+        {
+            (void)g;
+            if (p)
+            {
+                groups.emplace_back(p, group_id);
+            }
+        }
+    };
+    appendGroup(stem_conv1.get(), 0u);
+    appendGroup(stem_bn1.get(), 0u);
+    appendGroup(stem_conv2.get(), 0u);
+    appendGroup(stem_bn2.get(), 0u);
+    appendGroup(stem_conv3.get(), 0u);
+    appendGroup(stem_bn3.get(), 0u);
+    for (uint32_t s = 0; s < 4u; ++s)
+    {
+        for (const auto &block : stages[s])
+        {
+            appendGroup(block.get(), s);
+        }
+    }
+    return groups;
 }
 
 std::vector<Tensor *> Multi_Scale_ResNet34D_Layer::getStateTensors()

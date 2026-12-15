@@ -1925,9 +1925,27 @@ bool testMultiScaleParityAndSerialization()
 
     Tensor x_gpu(Shape{b, 112}, x_raw, Execution_Target::VULKAN_GPU);
     Tensor g_gpu(Shape{b, k}, g_raw, Execution_Target::VULKAN_GPU);
+
+    struct Scoped_Cm_Guard
+    {
+        bool prev_cm = false;
+        Scoped_Cm_Guard() noexcept : prev_cm(Execution_Engine::getInstance().isCooperativeMatrixEnabled()) {}
+        ~Scoped_Cm_Guard() noexcept
+        {
+            try
+            {
+                Execution_Engine::getInstance().setCooperativeMatrixEnabled(prev_cm);
+            }
+            catch (...)
+            {
+            }
+        }
+    } cm_guard;
+
+    Execution_Engine::getInstance().setCooperativeMatrixEnabled(false);
     Tensor y_gpu = gpu_head->forward(x_gpu);
     Tensor dx_gpu = gpu_head->backward(g_gpu);
-    device::executeGraph();
+    device::synchronize();
 
     if (y_cpu.getShape() != Shape{b, k} || dx_cpu.getShape() != Shape{b, 112})
     {
@@ -1939,19 +1957,70 @@ bool testMultiScaleParityAndSerialization()
     const auto dx_cpu_d = dx_cpu.getData();
     const auto dx_gpu_d = dx_gpu.getData();
 
+    float max_y_diff = 0.0f;
     for (size_t i = 0; i < y_cpu_d.size(); ++i)
     {
-        if (!std::isfinite(y_cpu_d[i]) || !std::isfinite(y_gpu_d[i]) ||
-            std::fabs(y_cpu_d[i] - y_gpu_d[i]) > 1e-3f)
+        if (!std::isfinite(y_cpu_d[i]) || !std::isfinite(y_gpu_d[i]))
         {
+            std::cout << "  [FAIL] testMultiScaleParityAndSerialization FP32 y non-finite\n";
             return false;
         }
+        max_y_diff = std::max(max_y_diff, std::fabs(y_cpu_d[i] - y_gpu_d[i]));
     }
+    float max_dx_diff = 0.0f;
     for (size_t i = 0; i < dx_cpu_d.size(); ++i)
     {
-        if (!std::isfinite(dx_cpu_d[i]) || !std::isfinite(dx_gpu_d[i]) ||
-            std::fabs(dx_cpu_d[i] - dx_gpu_d[i]) > 1e-3f)
+        if (!std::isfinite(dx_cpu_d[i]) || !std::isfinite(dx_gpu_d[i]))
         {
+            std::cout << "  [FAIL] testMultiScaleParityAndSerialization FP32 dx non-finite\n";
+            return false;
+        }
+        max_dx_diff = std::max(max_dx_diff, std::fabs(dx_cpu_d[i] - dx_gpu_d[i]));
+    }
+    if (max_y_diff > 1e-3f || max_dx_diff > 1e-3f)
+    {
+        std::cout << std::format(
+            "  [FAIL] testMultiScaleParityAndSerialization FP32 parity: max_y_diff={:.6e}, max_dx_diff={:.6e}\n",
+            max_y_diff, max_dx_diff);
+        return false;
+    }
+
+    if (cm_guard.prev_cm)
+    {
+        Execution_Engine::getInstance().setCooperativeMatrixEnabled(true);
+        gpu_head->resetGradients();
+        gpu_head->resetGradient();
+        Tensor y_gpu_cm = gpu_head->forward(x_gpu);
+        Tensor dx_gpu_cm = gpu_head->backward(g_gpu);
+        device::synchronize();
+
+        const auto y_cm_d = y_gpu_cm.getData();
+        const auto dx_cm_d = dx_gpu_cm.getData();
+        float cm_y_diff = 0.0f;
+        float cm_dx_diff = 0.0f;
+        for (size_t i = 0; i < y_cpu_d.size() && i < y_cm_d.size(); ++i)
+        {
+            if (!std::isfinite(y_cm_d[i]))
+            {
+                std::cout << "  [FAIL] testMultiScaleParityAndSerialization CoopMat y non-finite\n";
+                return false;
+            }
+            cm_y_diff = std::max(cm_y_diff, std::fabs(y_cpu_d[i] - y_cm_d[i]));
+        }
+        for (size_t i = 0; i < dx_cpu_d.size() && i < dx_cm_d.size(); ++i)
+        {
+            if (!std::isfinite(dx_cm_d[i]))
+            {
+                std::cout << "  [FAIL] testMultiScaleParityAndSerialization CoopMat dx non-finite\n";
+                return false;
+            }
+            cm_dx_diff = std::max(cm_dx_diff, std::fabs(dx_cpu_d[i] - dx_cm_d[i]));
+        }
+        if (cm_y_diff > 2e-2f || cm_dx_diff > 2e-2f)
+        {
+            std::cout << std::format(
+                "  [FAIL] testMultiScaleParityAndSerialization CoopMat FP16 parity: max_y_diff={:.6e}, max_dx_diff={:.6e}\n",
+                cm_y_diff, cm_dx_diff);
             return false;
         }
     }
@@ -2210,7 +2279,7 @@ bool testMultiScaleResNet34DAndSafeTensors()
     {
         return false;
     }
-    if (std::abs(stem_w[0] - 2.0f) > 1e-5f || std::abs(stem_w[32] - 0.0f) > 1e-5f)
+    if (std::abs(stem_w[0] - 6.0f) > 1e-5f || std::abs(stem_w[32] - 0.0f) > 1e-5f)
     {
         return false;
     }
@@ -2249,6 +2318,28 @@ bool testMultiScaleResNet34DAndSafeTensors()
         if (std::abs(out_vals[i] - rel_vals[i]) > 1e-4f) return false;
     }
 
+    {
+        net_cpu.setTrainingMode(false);
+        Tensor single_x34(
+            Shape{ 1, 64, 64, 2 },
+            std::vector<float>(x_raw.begin(), x_raw.begin() + 64 * 64 * 2),
+            Execution_Target::CPU);
+        chexlocalize::Gradcam_Engine gradcam34(net_cpu);
+        const std::array<size_t, 2> target_classes34 = { 1, 9 };
+        const auto heatmaps34 = gradcam34.generateMultiHeatmaps(single_x34, target_classes34, 64, 64);
+        if (heatmaps34.size() != 2 || heatmaps34[0].size() != 64 * 64 || heatmaps34[1].size() != 64 * 64)
+        {
+            return false;
+        }
+        for (const auto &hm : heatmaps34)
+        {
+            for (float v : hm)
+            {
+                if (!std::isfinite(v)) return false;
+            }
+        }
+    }
+
     if (hasVulkanDevice())
     {
         Neural_Network net_gpu(Execution_Target::VULKAN_GPU);
@@ -2279,11 +2370,438 @@ bool testMultiScaleResNet34DAndSafeTensors()
     return true;
 }
 
+bool testConv2dBackwardInputCoopMatParity()
+{
+    if (!hasVulkanDevice())
+    {
+        return true;
+    }
+
+    struct Conv_Case
+    {
+        uint32_t b;
+        uint32_t h;
+        uint32_t w;
+        uint32_t ic;
+        uint32_t oc;
+        uint32_t k;
+        uint32_t s;
+        uint32_t p;
+    };
+
+    const std::array<Conv_Case, 4> cases = {{
+        { 2, 16, 16, 32, 32, 3, 1, 1 },
+        { 2, 16, 16, 64, 128, 3, 2, 1 },
+        { 2, 16, 16, 64, 128, 1, 1, 0 },
+        { 2, 12, 12, 20, 24, 3, 1, 1 },
+    }};
+
+    auto max_abs_diff = [](const std::vector<float> &a, const std::vector<float> &b) -> float {
+        if (a.size() != b.size()) return std::numeric_limits<float>::infinity();
+        float m = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<float>::infinity();
+            m = std::max(m, std::abs(a[i] - b[i]));
+        }
+        return m;
+    };
+
+    auto cosine_sim = [](const std::vector<float> &a, const std::vector<float> &b) -> float {
+        if (a.size() != b.size() || a.empty()) return 0.0f;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            const double va = static_cast<double>(a[i]);
+            const double vb = static_cast<double>(b[i]);
+            if (!std::isfinite(va) || !std::isfinite(vb)) return 0.0f;
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        const double denom = std::sqrt(na) * std::sqrt(nb);
+        return (denom > 1e-12) ? static_cast<float>(dot / denom) : 0.0f;
+    };
+
+    for (size_t idx = 0; idx < cases.size(); ++idx)
+    {
+        const Conv_Case &c = cases[idx];
+        const uint32_t oh = (c.h + 2 * c.p - c.k) / c.s + 1;
+        const uint32_t ow = (c.w + 2 * c.p - c.k) / c.s + 1;
+        const auto x_vals = generateRandomNormalVector(static_cast<size_t>(c.b) * c.h * c.w * c.ic, 0.0f, 0.4f, 700u + static_cast<uint32_t>(idx));
+        const auto w_vals = generateRandomNormalVector(static_cast<size_t>(c.k) * c.k * c.ic * c.oc, 0.0f, 0.2f, 800u + static_cast<uint32_t>(idx));
+        const auto b_vals = generateRandomNormalVector(c.oc, 0.0f, 0.1f, 900u + static_cast<uint32_t>(idx));
+        const auto dy_vals = generateRandomNormalVector(static_cast<size_t>(c.b) * oh * ow * c.oc, 0.0f, 0.4f, 1000u + static_cast<uint32_t>(idx));
+
+        Neural_Network net_cpu(Execution_Target::CPU);
+        auto conv_cpu_u = std::make_unique<Conv2d_Layer>(c.h, c.w, c.ic, c.oc, c.k, c.s, c.p, Execution_Target::CPU);
+        auto *conv_cpu = conv_cpu_u.get();
+        conv_cpu->setWeights(Tensor(1, w_vals.size(), w_vals, Execution_Target::CPU));
+        conv_cpu->setBiases(Tensor(1, c.oc, b_vals, Execution_Target::CPU));
+        net_cpu.addLayer(std::move(conv_cpu_u));
+        net_cpu.setTrainingMode(true);
+
+        Tensor x_cpu(Shape{ c.b, c.h, c.w, c.ic }, x_vals, Execution_Target::CPU);
+        Tensor dy_cpu(Shape{ c.b, oh, ow, c.oc }, dy_vals, Execution_Target::CPU);
+        (void)net_cpu.forward(x_cpu);
+        Tensor dx_cpu = net_cpu.backward(dy_cpu, true);
+        const auto dx_cpu_vec = dx_cpu.getData();
+        const auto dw_cpu_vec = conv_cpu->getParametersAndGradients()[0].second->getData();
+
+        Neural_Network net_gpu(Execution_Target::VULKAN_GPU);
+        auto conv_gpu_u = std::make_unique<Conv2d_Layer>(c.h, c.w, c.ic, c.oc, c.k, c.s, c.p, Execution_Target::VULKAN_GPU);
+        auto *conv_gpu = conv_gpu_u.get();
+        conv_gpu->setWeights(Tensor(1, w_vals.size(), w_vals, Execution_Target::VULKAN_GPU));
+        conv_gpu->setBiases(Tensor(1, c.oc, b_vals, Execution_Target::VULKAN_GPU));
+        net_gpu.addLayer(std::move(conv_gpu_u));
+        net_gpu.enableMixedPrecision(true);
+        net_gpu.enableCooperativeMatrix(true);
+        net_gpu.setTrainingMode(true);
+
+        Tensor x_gpu(Shape{ c.b, c.h, c.w, c.ic }, x_vals, Execution_Target::VULKAN_GPU);
+        Tensor dy_gpu(Shape{ c.b, oh, ow, c.oc }, dy_vals, Execution_Target::VULKAN_GPU);
+        (void)net_gpu.forward(x_gpu);
+        Tensor dx_gpu = net_gpu.backward(dy_gpu, true);
+        device::synchronize();
+        const auto dx_gpu_vec = dx_gpu.getData();
+        const auto dw_gpu_vec = conv_gpu->getParametersAndGradients()[0].second->getData();
+
+        if (dx_cpu_vec.size() != dx_gpu_vec.size() || dw_cpu_vec.size() != dw_gpu_vec.size())
+        {
+            return false;
+        }
+        const float dx_diff = max_abs_diff(dx_cpu_vec, dx_gpu_vec);
+        const float dx_cos = cosine_sim(dx_cpu_vec, dx_gpu_vec);
+        const float dw_cos = cosine_sim(dw_cpu_vec, dw_gpu_vec);
+        if (!std::isfinite(dx_diff) || dx_diff > 5e-2f || dx_cos < 0.999f || dw_cos < 0.999f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool testResNet34dFp16LossScaleAndDescent()
+{
+    if (!hasVulkanDevice())
+    {
+        return true;
+    }
+
+    auto cosine_sim = [](const std::vector<float> &a, const std::vector<float> &b) -> float {
+        if (a.size() != b.size() || a.empty()) return 0.0f;
+        double dot = 0.0;
+        double na = 0.0;
+        double nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i)
+        {
+            const double va = static_cast<double>(a[i]);
+            const double vb = static_cast<double>(b[i]);
+            if (!std::isfinite(va) || !std::isfinite(vb)) return 0.0f;
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        const double denom = std::sqrt(na) * std::sqrt(nb);
+        return (denom > 1e-18) ? static_cast<float>(dot / denom) : 0.0f;
+    };
+
+    auto gradStats = [](const std::vector<float> &g, float scale_inv) -> std::tuple<std::vector<float>, float, float> {
+        std::vector<float> out(g.size());
+        double sq = 0.0;
+        size_t zeros = 0;
+        for (size_t i = 0; i < g.size(); ++i)
+        {
+            if (!std::isfinite(g[i])) return {{}, -1.0f, 1.0f};
+            const float v = g[i] * scale_inv;
+            out[i] = v;
+            if (g[i] == 0.0f) ++zeros;
+            sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float rms = g.empty() ? 0.0f : static_cast<float>(std::sqrt(sq / static_cast<double>(g.size())));
+        const float zero_frac = g.empty() ? 1.0f : static_cast<float>(zeros) / static_cast<float>(g.size());
+        return {std::move(out), rms, zero_frac};
+    };
+
+    auto makeGpuClone = [](const Neural_Network &src, float init_scale, float max_scale) {
+        auto dst = std::make_unique<Neural_Network>(Execution_Target::VULKAN_GPU);
+        for (const auto &layer : src.getLayers())
+        {
+            auto cloned = layer->clone();
+            cloned->setExecutionTarget(Execution_Target::VULKAN_GPU);
+            dst->addLayer(std::move(cloned));
+        }
+        dst->setLossScaler(Loss_Scaler(init_scale, 2.0f, 0.5f, 500u, true, max_scale, 1.0f));
+        dst->enableMixedPrecision(true);
+        dst->enableCooperativeMatrix(true);
+        dst->setTrainingMode(true);
+        return dst;
+    };
+
+    Neural_Network net_cpu(Execution_Target::CPU);
+    auto bb_cpu = std::make_unique<Multi_Scale_ResNet34D_Layer>(128, 128, 2, Execution_Target::CPU, true, true);
+    net_cpu.addLayer(std::move(bb_cpu));
+    net_cpu.addLayer<Csra_Head_Layer>(
+        std::vector<uint32_t>{ 128, 256, 512 }, 10u,
+        std::vector<uint32_t>{ 16, 8, 4 }, std::vector<uint32_t>{ 16, 8, 4 },
+        0.5f, 0.0f, Execution_Target::CPU, Data_Type::FLOAT32);
+    net_cpu.setTrainingMode(true);
+
+    auto net_gpu_s1 = makeGpuClone(net_cpu, 1.0f, 1.0f);
+    auto net_gpu_s1024 = makeGpuClone(net_cpu, 1024.0f, 4096.0f);
+
+    const std::vector<float> x_raw = generateRandomNormalVector(2 * 128 * 128 * 2, 0.0f, 0.5f, 707);
+    const std::vector<float> y_raw = {
+        1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f
+    };
+
+    Asl_Cost asl_cpu(0.0f, 2.0f, 0.05f, 1e-7f, Execution_Target::CPU);
+    Asl_Cost asl_gpu(0.0f, 2.0f, 0.05f, 1e-7f, Execution_Target::VULKAN_GPU);
+
+    auto runBackwardRealistic = [&](Neural_Network &net, Asl_Cost &asl, Execution_Target tgt) {
+        Tensor x(Shape{ 2, 128, 128, 2 }, x_raw, tgt);
+        Tensor y(Shape{ 2, 10 }, y_raw, tgt);
+        Tensor probs = net.forward(x).sigmoid();
+        Tensor grad_probs(tgt);
+        Tensor loss_t(0, 0, tgt);
+        asl.enqueueLossAndGradient(probs, y, grad_probs, loss_t, 256u);
+        Tensor grad_logits = probs.sigmoidBackward(grad_probs);
+        grad_logits.mulScalar(0.25f, grad_logits);
+        net.backward(grad_logits, true);
+        if (tgt == Execution_Target::VULKAN_GPU)
+        {
+            device::synchronize();
+        }
+    };
+
+    runBackwardRealistic(net_cpu, asl_cpu, Execution_Target::CPU);
+    runBackwardRealistic(*net_gpu_s1, asl_gpu, Execution_Target::VULKAN_GPU);
+    runBackwardRealistic(*net_gpu_s1024, asl_gpu, Execution_Target::VULKAN_GPU);
+
+    const auto pairs_cpu = net_cpu.getParametersAndGradients();
+    const auto pairs_s1 = net_gpu_s1->getParametersAndGradients();
+    const auto pairs_s1024 = net_gpu_s1024->getParametersAndGradients();
+    if (pairs_cpu.size() != pairs_s1.size() || pairs_cpu.size() != pairs_s1024.size())
+    {
+        return false;
+    }
+
+    auto findFirstIdxByElems = [&](size_t elems) -> size_t {
+        for (size_t i = 0; i < pairs_cpu.size(); ++i)
+        {
+            if (pairs_cpu[i].first && pairs_cpu[i].first->getTotalElements() == elems)
+            {
+                return i;
+            }
+        }
+        return pairs_cpu.size();
+    };
+
+    struct Sample_Layer
+    {
+        const char *name;
+        size_t idx;
+    };
+    const std::array<Sample_Layer, 7> samples = {{
+        { "stem_conv1", findFirstIdxByElems(3 * 3 * 2 * 32) },
+        { "stem_conv2", findFirstIdxByElems(3 * 3 * 32 * 32) },
+        { "stage1_conv", findFirstIdxByElems(3 * 3 * 64 * 64) },
+        { "stage2_conv", findFirstIdxByElems(3 * 3 * 64 * 128) },
+        { "stage3_conv", findFirstIdxByElems(3 * 3 * 128 * 256) },
+        { "stage4_conv", findFirstIdxByElems(3 * 3 * 256 * 512) },
+        { "csra_cls_w", findFirstIdxByElems(10 * (128 + 256 + 512)) }
+    }};
+
+    for (const auto &s : samples)
+    {
+        if (s.idx >= pairs_cpu.size()) return false;
+        const auto [g_cpu, rms_cpu, z_cpu] = gradStats(pairs_cpu[s.idx].second->getData(), 1.0f);
+        const auto [g_s1, rms_s1, z_s1] = gradStats(pairs_s1[s.idx].second->getData(), 1.0f);
+        const auto [g_s1024, rms_s1024, z_s1024] = gradStats(pairs_s1024[s.idx].second->getData(), 1.0f / 1024.0f);
+        if (rms_cpu < 0.0f || rms_s1 < 0.0f || rms_s1024 < 0.0f) return false;
+
+        const float cos_s1 = cosine_sim(g_cpu, g_s1);
+        const float cos_s1024 = cosine_sim(g_cpu, g_s1024);
+        std::cout << std::format(
+            "  [ResNet34D Grad Parity] {:<12s} | cpu_rms={:.3e} cpu_z={:.2f} | s1 cos={:.4f} z={:.2f} | s1024 cos={:.4f} z={:.2f}\n",
+            s.name, rms_cpu, z_cpu, cos_s1, z_s1, cos_s1024, z_s1024);
+        if (cos_s1024 < 0.95f)
+        {
+            return false;
+        }
+    }
+
+    auto globalNorm = [&](const std::vector<std::pair<Tensor *, Tensor *>> &pairs, float inv_scale) -> double {
+        double sq = 0.0;
+        for (const auto &[p, g] : pairs)
+        {
+            if (!g || g->isEmpty()) continue;
+            for (float v : g->getData())
+            {
+                if (!std::isfinite(v)) return -1.0;
+                const double u = static_cast<double>(v) * inv_scale;
+                sq += u * u;
+            }
+        }
+        return std::sqrt(sq);
+    };
+    const double norm_cpu = globalNorm(pairs_cpu, 1.0);
+    const double norm_s1024 = globalNorm(pairs_s1024, 1.0 / 1024.0);
+    if (norm_cpu <= 0.0 || norm_s1024 <= 0.0) return false;
+    const double rel_norm_err = std::abs(norm_s1024 - norm_cpu) / norm_cpu;
+    std::cout << std::format(
+        "  [ResNet34D Global Grad Norm] cpu={:.6e} s1024={:.6e} rel_err={:.4f}\n",
+        norm_cpu, norm_s1024, rel_norm_err);
+    if (rel_norm_err > 0.15)
+    {
+        return false;
+    }
+
+    net_gpu_s1024->resetGradients();
+    net_gpu_s1024->reset();
+
+    auto &sched = net_gpu_s1024->setLearningRate<Cosine_Annealing>(5e-4f, 1e-5f, 4);
+    auto &opt = net_gpu_s1024->setOptimizer<Adam_Optimizer>(sched, 0.9f, 0.999f, 1e-8f, 1.0f, 1e-4f);
+    auto nd_vec = net_gpu_s1024->getNoDecayParameters();
+    opt.setNoDecayParameters(std::unordered_set<const Tensor *>(nd_vec.begin(), nd_vec.end()));
+
+    Model_Ema ema(0.95f);
+    ema.initialize(*net_gpu_s1024);
+
+    Tensor x_tr(Shape{ 2, 128, 128, 2 }, x_raw, Execution_Target::VULKAN_GPU);
+    Tensor y_tr(Shape{ 2, 10 }, y_raw, Execution_Target::VULKAN_GPU);
+
+    auto measureEvalLoss = [&](Neural_Network &net) -> float {
+        const bool prev_t = net.isTrainingMode();
+        net.setTrainingMode(false);
+        Tensor probs = net.forward(x_tr).sigmoid();
+        device::synchronize();
+        const float l = asl_gpu.computeLoss(probs, y_tr);
+        net.reset();
+        net.setTrainingMode(prev_t);
+        return l;
+    };
+
+    const float init_loss = measureEvalLoss(*net_gpu_s1024);
+    if (!std::isfinite(init_loss) || init_loss <= 0.0f) return false;
+
+    const size_t accum_steps = 4;
+    const size_t total_steps = 6;
+    for (size_t step = 0; step < total_steps; ++step)
+    {
+        for (size_t a = 0; a < accum_steps; ++a)
+        {
+            net_gpu_s1024->enableGradientAccumulation(a > 0);
+            Tensor probs = net_gpu_s1024->forward(x_tr).sigmoid();
+            Tensor grad_probs(Execution_Target::VULKAN_GPU);
+            Tensor loss_t(0, 0, Execution_Target::VULKAN_GPU);
+            asl_gpu.enqueueLossAndGradient(probs, y_tr, grad_probs, loss_t, 256u);
+            Tensor grad_logits = probs.sigmoidBackward(grad_probs);
+            grad_logits.mulScalar(1.0f / static_cast<float>(accum_steps), grad_logits);
+            net_gpu_s1024->backward(grad_logits, true);
+            device::executeGraph();
+            net_gpu_s1024->reset();
+        }
+        const float cur_scale = net_gpu_s1024->getLossScaler().getScaleFactor();
+        const float gn = net_gpu_s1024->clipGradients(1.0f);
+        if (!std::isfinite(gn)) return false;
+        opt.step(net_gpu_s1024->getParametersAndGradients(), cur_scale);
+        net_gpu_s1024->invalidateLayerWeightCaches();
+        ema.update(*net_gpu_s1024);
+        device::synchronize();
+        const bool gpu_ovf = opt.consumeGpuOverflowDetected();
+        net_gpu_s1024->getLossScaler().step(gpu_ovf);
+        net_gpu_s1024->resetGradients();
+        if (gpu_ovf) return false;
+
+        if (step == 2 || step == total_steps - 1)
+        {
+            Scoped_Ema_Swap ema_guard(ema, *net_gpu_s1024);
+            const float ema_loss = measureEvalLoss(*net_gpu_s1024);
+            if (!std::isfinite(ema_loss)) return false;
+        }
+    }
+
+    const float final_loss = measureEvalLoss(*net_gpu_s1024);
+    std::cout << std::format("  [ResNet34D Multi-Step Descent] init_loss={:.4f} -> final_loss={:.4f}\n", init_loss, final_loss);
+    if (!std::isfinite(final_loss) || final_loss >= init_loss * 0.75f)
+    {
+        return false;
+    }
+
+    {
+        Scoped_Ema_Swap ema_guard(ema, *net_gpu_s1024);
+        const float ema_final_loss = measureEvalLoss(*net_gpu_s1024);
+        if (!std::isfinite(ema_final_loss)) return false;
+    }
+    return true;
+}
+
+bool testResNet34dStageGroupCoverage()
+{
+    Multi_Scale_ResNet34D_Layer bb(64, 64, 2, Execution_Target::CPU, true, true);
+    const auto all_params = bb.getParametersAndGradients();
+    const auto groups = bb.getParameterStageGroups();
+    if (all_params.empty() || groups.size() != all_params.size())
+    {
+        return false;
+    }
+    std::array<size_t, 4> counts{};
+    std::unordered_set<const Tensor *> grouped_set;
+    grouped_set.reserve(groups.size());
+    for (const auto &[p, gid] : groups)
+    {
+        if (!p || gid >= 4)
+        {
+            return false;
+        }
+        ++counts[gid];
+        grouped_set.insert(p);
+    }
+    for (size_t g = 0; g < 4; ++g)
+    {
+        if (counts[g] == 0)
+        {
+            return false;
+        }
+    }
+    for (const auto &[p, grad] : all_params)
+    {
+        (void)grad;
+        if (!grouped_set.contains(p))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool runSuite()
 {
-    return testMultiScaleParityAndSerialization() &&
-           testResnet18TransferFreezeUnfreezeAndGradcam() &&
-           testMultiScaleResNet34DAndSafeTensors();
+    struct Sub_Case
+    {
+        const char *name;
+        bool (*fn)();
+    };
+    const std::array<Sub_Case, 6> cases = {{
+        { "testMultiScaleParityAndSerialization", &testMultiScaleParityAndSerialization },
+        { "testResnet18TransferFreezeUnfreezeAndGradcam", &testResnet18TransferFreezeUnfreezeAndGradcam },
+        { "testMultiScaleResNet34DAndSafeTensors", &testMultiScaleResNet34DAndSafeTensors },
+        { "testConv2dBackwardInputCoopMatParity", &testConv2dBackwardInputCoopMatParity },
+        { "testResNet34dFp16LossScaleAndDescent", &testResNet34dFp16LossScaleAndDescent },
+        { "testResNet34dStageGroupCoverage", &testResNet34dStageGroupCoverage }
+    }};
+    bool all_ok = true;
+    for (const auto &c : cases)
+    {
+        if (!c.fn())
+        {
+            std::cout << "  [FAIL] " << c.name << "\n";
+            all_ok = false;
+        }
+    }
+    return all_ok;
 }
 }
 

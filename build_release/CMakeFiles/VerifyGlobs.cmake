@@ -55,6 +55,7 @@ set(OLD_GLOB
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_backward_pass_input_gradient.comp"
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_backward_pass_weight_bias_gradient.comp"
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_bias_gradient.comp"
+  "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_col2im_fp16.comp"
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_forward_pass.comp"
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_im2col_fp16.comp"
   "D:/Not Python Projects/CheXpert/compute_shader/comp/conv2d_im2col_transposed.comp"

@@ -937,6 +937,99 @@ bool testPhase3And4UnifiedFusion()
     return true;
 }
 
+bool testDiscriminativeLrAdam()
+{
+    auto failStep = [](const char *name) -> bool {
+        return failTestStep("DiscriminativeLrAdam", name);
+    };
+
+    Execution_Engine &engine = Execution_Engine::getInstance();
+    Scoped_Engine_Flags_Guard guard;
+
+    const std::array<Shape, 5> shapes = {
+        Shape{1, 64},
+        Shape{1, 64},
+        Shape{1, 64},
+        Shape{1, 64},
+        Shape{4, 64}
+    };
+    const std::array<float, 5> scales = { 0.0f, 0.25f, 1.0f, 3.0f, 0.5f };
+
+    std::vector<Tensor> p_cpu, g_cpu, p_gpu, g_gpu;
+    std::vector<std::vector<float>> init_vals(5);
+    for (size_t k = 0; k < 5; ++k)
+    {
+        const size_t n = shapes[k].getTotalElements();
+        init_vals[k].resize(n);
+        std::vector<float> gv(n);
+        for (size_t i = 0; i < n; ++i)
+        {
+            init_vals[k][i] = 0.2f + 0.01f * static_cast<float>((i + k * 7) % 13);
+            gv[i] = 0.05f * static_cast<float>(static_cast<int>((i * 3 + k) % 9) - 4);
+        }
+        p_cpu.emplace_back(shapes[k], init_vals[k], Execution_Target::CPU);
+        g_cpu.emplace_back(shapes[k], gv, Execution_Target::CPU);
+        p_gpu.emplace_back(shapes[k], init_vals[k], Execution_Target::VULKAN_GPU);
+        g_gpu.emplace_back(shapes[k], gv, Execution_Target::VULKAN_GPU);
+    }
+
+    std::vector<std::pair<Tensor *, Tensor *>> cpu_pairs, gpu_pairs;
+    std::unordered_map<const Tensor *, float> cpu_scales, gpu_scales;
+    for (size_t k = 0; k < 5; ++k)
+    {
+        cpu_pairs.emplace_back(&p_cpu[k], &g_cpu[k]);
+        gpu_pairs.emplace_back(&p_gpu[k], &g_gpu[k]);
+        cpu_scales[&p_cpu[k]] = scales[k];
+        gpu_scales[&p_gpu[k]] = scales[k];
+    }
+
+    Adam_Optimizer opt_cpu(1e-2f, 0.9f, 0.999f, 1e-8f, 1.0f, 0.01f);
+    Adam_Optimizer opt_gpu(1e-2f, 0.9f, 0.999f, 1e-8f, 1.0f, 0.01f);
+    opt_cpu.setParameterLrScales(cpu_scales);
+    opt_gpu.setParameterLrScales(gpu_scales);
+    opt_cpu.addNoDecayParameter(&p_cpu[1]);
+    opt_gpu.addNoDecayParameter(&p_gpu[1]);
+
+    for (int step = 0; step < 3; ++step)
+    {
+        opt_cpu.step(cpu_pairs, 1.0f);
+        opt_gpu.step(gpu_pairs, 1.0f);
+        engine.executeGraph();
+    }
+    engine.waitIdle();
+    if (opt_gpu.consumeGpuOverflowDetected())
+    {
+        return failStep("Unexpected GPU overflow on finite discriminative LR test");
+    }
+
+    if (!verifyMatrix(p_cpu[0], init_vals[0], 1e-6f) || !verifyMatrix(p_gpu[0], init_vals[0], 1e-6f))
+    {
+        return failStep("Scale=0.0 parameter did not stay frozen");
+    }
+    for (size_t k = 1; k < 5; ++k)
+    {
+        if (!verifyMatrix(p_gpu[k], p_cpu[k].getData(), 1e-3f))
+        {
+            return failStep("Discriminative LR CPU vs GPU parity mismatch");
+        }
+    }
+
+    Tensor p_ovf(Shape{1, 64}, init_vals[1], Execution_Target::VULKAN_GPU);
+    std::vector<float> g_ovf_vals(64, 0.05f);
+    g_ovf_vals[17] = std::numeric_limits<float>::infinity();
+    Tensor g_ovf(Shape{1, 64}, g_ovf_vals, Execution_Target::VULKAN_GPU);
+    Adam_Optimizer opt_ovf(1e-2f, 0.9f, 0.999f, 1e-8f, 1.0f, 0.0f);
+    opt_ovf.addParameterLrScale(&p_ovf, 0.25f);
+    opt_ovf.step({{&p_ovf, &g_ovf}}, 1.0f);
+    engine.executeGraph();
+    engine.waitIdle();
+    if (!opt_ovf.consumeGpuOverflowDetected())
+    {
+        return failStep("Overflow on scaled lr_scale=0.25 buffer was not detected");
+    }
+    return true;
+}
+
 void runPerfPhasesSuite(Test_Result_Counter &counter)
 {
     counter.record("  Phase 1 Kernel Optimizations:      ", testPhase1KernelOptimizations());
@@ -944,4 +1037,5 @@ void runPerfPhasesSuite(Test_Result_Counter &counter)
     counter.record("  Phase D Optimizations Suite:       ", testPhaseDOptimizations());
     counter.record("  Phase 2 Kernel Optimizations:      ", testPhase2KernelOptimizations());
     counter.record("  Phase 3&4 Unified Fusion & Cache:  ", testPhase3And4UnifiedFusion());
+    counter.record("  Discriminative LR Adam Suite:      ", testDiscriminativeLrAdam());
 }
