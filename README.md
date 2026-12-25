@@ -4,8 +4,6 @@
 
 ![Language](https://img.shields.io/badge/C%2B%2B-23-blue.svg)
 ![API](https://img.shields.io/badge/Vulkan-1.3-red.svg)
-![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20(Modal%20L40S)-success.svg)
-![Architecture](https://img.shields.io/badge/Architecture-Modular%20Shared%20Library-orange.svg)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 ---
