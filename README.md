@@ -1,4 +1,4 @@
-# CheXpert — VulkanML Medical Vision & Explainable Localization
+# CheXpert — VulkanML (Pure C++ Vulkan Implementation) Medical Vision & Explainable Localization
 
 > A native C++23 chest radiograph multi-label classification and explainable localization framework implemented on **Vulkan 1.3 Compute** — combining Stage 1 Residual Encoder U-Net lung segmentation with a Stage 2 Two-Channel `[Image, Mask]` ImageNet-pretrained **Multi-Scale ResNet-34D** backbone + Multi-Scale CSRA head, Discriminative LR, GPU Weight EMA, calibrated 4-view TTA, Multi-Scale HiResCAM, and Quaternion SLERP overlay blending.
 
